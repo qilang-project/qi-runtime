@@ -176,7 +176,7 @@ pub extern "C" fn qi_http_stream_open(
         _ => return -1,
     };
 
-    let mut builder = reqwest::blocking::Client::builder().connect_timeout(Duration::from_millis(
+    let mut builder = crate::io::tls_client::http客户端().connect_timeout(Duration::from_millis(
         if connect_timeout_ms > 0 {
             connect_timeout_ms as u64
         } else {

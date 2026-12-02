@@ -449,9 +449,9 @@ fn 找到空行(buf: &[u8]) -> Option<usize> {
 
 /// 生成随机 mask key
 fn rand_mask_key() -> [u8; 4] {
-    use rand::RngCore;
+    use rand::Rng;
     let mut key = [0u8; 4];
-    rand::thread_rng().fill_bytes(&mut key);
+    rand::rng().fill_bytes(&mut key);
     key
 }
 
@@ -884,9 +884,9 @@ fn parse_websocket_url(url: &str) -> Option<(String, u16, String)> {
 /// 而且严格的服务端/中间件会因为熵不足拒绝握手。掩码同理 —— 掩码可预测
 /// 就削弱了它防代理缓存投毒的本意。
 fn generate_websocket_key() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     base64_encode(&bytes)
 }
 

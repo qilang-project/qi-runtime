@@ -6,6 +6,17 @@ use super::{StdlibError, StdlibResult, StdlibValue};
 use md5::Md5;
 use sha2::{Digest, Sha256, Sha512};
 
+/// 摘要转小写十六进制。digest 0.11 的输出数组（hybrid_array::Array）不再实现
+/// LowerHex，`format!("{:x}", 结果)` 编不过，逐字节拼。
+fn 十六进制(字节: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut 串 = String::with_capacity(字节.len() * 2);
+    for b in 字节 {
+        let _ = write!(串, "{:02x}", b);
+    }
+    串
+}
+
 /// 加密操作类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
@@ -104,7 +115,7 @@ impl 加密模块 {
         let 结果 = 哈希器.finalize();
 
         let 哈希值 = match self.编码格式 {
-            编码格式::十六进制 => format!("{:x}", 结果),
+            编码格式::十六进制 => 十六进制(&结果),
             编码格式::Base64 => {
                 base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 结果)
             }
@@ -137,7 +148,7 @@ impl 加密模块 {
         let 结果 = 哈希器.finalize();
 
         let 哈希值 = match self.编码格式 {
-            编码格式::十六进制 => format!("{:x}", 结果),
+            编码格式::十六进制 => 十六进制(&结果),
             编码格式::Base64 => {
                 base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 结果)
             }
@@ -170,7 +181,7 @@ impl 加密模块 {
         let 结果 = 哈希器.finalize();
 
         let 哈希值 = match self.编码格式 {
-            编码格式::十六进制 => format!("{:x}", 结果),
+            编码格式::十六进制 => 十六进制(&结果),
             编码格式::Base64 => {
                 base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 结果)
             }
@@ -264,7 +275,7 @@ impl 加密模块 {
             }
         };
 
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         type HmacSha256 = Hmac<Sha256>;
 
         let mut mac = HmacSha256::new_from_slice(密钥).map_err(|e| StdlibError::CryptoError {
@@ -277,7 +288,7 @@ impl 加密模块 {
         let 认证码字节 = 结果.into_bytes();
 
         let 哈希值 = match self.编码格式 {
-            编码格式::十六进制 => format!("{:x}", 认证码字节),
+            编码格式::十六进制 => 十六进制(&认证码字节),
             编码格式::Base64 => {
                 base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 认证码字节)
             }
@@ -315,7 +326,7 @@ impl 加密模块 {
             }
         };
 
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         type HmacSha512 = Hmac<Sha512>;
 
         let mut mac = HmacSha512::new_from_slice(密钥).map_err(|e| StdlibError::CryptoError {
@@ -328,7 +339,7 @@ impl 加密模块 {
         let 认证码字节 = 结果.into_bytes();
 
         let 哈希值 = match self.编码格式 {
-            编码格式::十六进制 => format!("{:x}", 认证码字节),
+            编码格式::十六进制 => 十六进制(&认证码字节),
             编码格式::Base64 => {
                 base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 认证码字节)
             }

@@ -46,8 +46,7 @@ fn 执行HTTP请求(
     地址: &str,
     JSON体: Option<String>,
 ) -> Result<String, String> {
-    use reqwest::blocking::Client;
-    let 客户端 = Client::builder()
+    let 客户端 = crate::io::tls_client::http客户端()
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| format!("构建客户端失败: {}", e))?;
@@ -124,7 +123,7 @@ pub extern "C" fn qi_http_download_file(url: *const c_char, path: *const c_char)
         )
     };
 
-    let 客户端 = match reqwest::blocking::Client::builder()
+    let 客户端 = match crate::io::tls_client::http客户端()
         .timeout(Duration::from_secs(300))
         .build()
     {
@@ -208,7 +207,7 @@ pub extern "C" fn qi_http_head(url: *const c_char) -> *mut c_char {
 /// 获取状态码 / 请求头 两条一直留在旧的模拟客户端上没人发现 —— 直到
 /// tests/wasm/http断言.sh 拿原生和 wasm 对拍：服务器回 201，原生打出 200。
 fn 真状态码(方法: reqwest::Method, 地址: &str) -> Result<u16, String> {
-    let 客户端 = reqwest::blocking::Client::builder()
+    let 客户端 = crate::io::tls_client::http客户端()
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| e.to_string())?;
@@ -286,7 +285,7 @@ pub extern "C" fn qi_http_request(
             Err(_) => reqwest::Method::GET,
         };
         let 结果 = (|| -> Result<serde_json::Value, String> {
-            let 客户端 = reqwest::blocking::Client::builder()
+            let 客户端 = crate::io::tls_client::http客户端()
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
                 .map_err(|e| e.to_string())?;
@@ -459,7 +458,7 @@ pub extern "C" fn qi_http_request_execute(handle: i64) -> *mut c_char {
     };
 
     let 结果 = (|| -> Result<String, String> {
-        let 客户端 = reqwest::blocking::Client::builder()
+        let 客户端 = crate::io::tls_client::http客户端()
             .timeout(请求.timeout)
             .build()
             .map_err(|e| format!("构建客户端失败: {}", e))?;
@@ -525,7 +524,7 @@ pub extern "C" fn qi_http_request_execute_to_file(handle: i64, path: *const c_ch
         None => return -1,
     };
 
-    let 客户端 = match reqwest::blocking::Client::builder()
+    let 客户端 = match crate::io::tls_client::http客户端()
         .timeout(请求.timeout)
         .build()
     {

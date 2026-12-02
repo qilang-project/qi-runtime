@@ -2,7 +2,7 @@
 //!
 //! 提供随机数生成功能
 
-use rand::Rng;
+use rand::RngExt;
 use std::os::raw::c_char;
 use uuid::Uuid;
 
@@ -13,8 +13,8 @@ pub extern "C" fn qi_random_int(min: i64, max: i64) -> i64 {
         return min;
     }
 
-    let mut rng = rand::thread_rng();
-    rng.gen_range(min..max)
+    let mut rng = rand::rng();
+    rng.random_range(min..max)
 }
 
 /// 生成随机浮点数 [min, max)
@@ -24,15 +24,15 @@ pub extern "C" fn qi_random_float(min: f64, max: f64) -> f64 {
         return min;
     }
 
-    let mut rng = rand::thread_rng();
-    rng.gen_range(min..max)
+    let mut rng = rand::rng();
+    rng.random_range(min..max)
 }
 
 /// 生成随机布尔值
 #[no_mangle]
 pub extern "C" fn qi_random_bool() -> i32 {
-    let mut rng = rand::thread_rng();
-    if rng.gen_bool(0.5) {
+    let mut rng = rand::rng();
+    if rng.random_bool(0.5) {
         1
     } else {
         0
@@ -46,8 +46,8 @@ pub extern "C" fn qi_random_string(length: i64) -> *mut c_char {
         return std::ptr::null_mut();
     }
 
-    use rand::distributions::Alphanumeric;
-    let mut rng = rand::thread_rng();
+    use rand::distr::Alphanumeric;
+    let mut rng = rand::rng();
 
     let random_string: String = (0..length)
         .map(|_| rng.sample(Alphanumeric) as char)

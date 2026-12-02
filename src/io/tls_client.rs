@@ -57,6 +57,20 @@ fn 取客户配置() -> Arc<ClientConfig> {
         .clone()
 }
 
+/// reqwest（阻塞）客户端的统一入口。所有 HTTP 请求都从这里起 builder。
+///
+/// reqwest 0.13 起 rustls 默认走 aws-lc-rs（要编 C、伤 zig 交叉编译），我们开的是
+/// `rustls-no-provider`；而它在没有进程级 CryptoProvider 时**建 Client 直接 panic**，
+/// 根证书也改成读系统证书库（rustls-platform-verifier）——最小化容器里没有证书库就全线
+/// TLS 失败。所以这里把和 TLS 客户流同一份配置（ring + 编进去的 Mozilla 根证书 +
+/// QI_TLS_CA_FILE/SSL_CERT_FILE 额外根）交给 reqwest，行为与 0.12 时一致。
+/// ALPN 要自己设：预配置的 ClientConfig reqwest 不会再动，不设就协商不出 h2。
+pub(crate) fn http客户端() -> reqwest::blocking::ClientBuilder {
+    let mut 配置 = (*取客户配置()).clone();
+    配置.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    reqwest::blocking::Client::builder().tls_backend_preconfigured(配置)
+}
+
 /// 额外信任的根证书（PEM）：`QI_TLS_CA_FILE`，没设就看 `SSL_CERT_FILE`。
 ///
 /// 内置的 Mozilla 根证书认不了内网 CA 和自签证书 —— 公司内网的 wss 网关、

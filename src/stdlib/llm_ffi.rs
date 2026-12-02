@@ -4,7 +4,7 @@
 
 #![allow(non_snake_case)]
 
-use rand::RngCore;
+use rand::TryRng;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error as _;
@@ -48,7 +48,8 @@ fn 分配可靠流句柄() -> i64 {
         .lock()
         .unwrap();
     loop {
-        let 句柄 = (rand::rngs::OsRng.next_u64() & i64::MAX as u64) as i64;
+        let 句柄 =
+            (rand::rngs::SysRng.try_next_u64().expect("系统随机源不可用") & i64::MAX as u64) as i64;
         if 句柄 != 0 && 已分配.insert(句柄) {
             return 句柄;
         }
@@ -639,8 +640,6 @@ impl LLM会话 {
     /// anthropic: x-api-key: <key> + anthropic-version: 2023-06-01
     /// gemini: x-goog-api-key: <key>
     fn 发送请求体(&self, 请求体: Value) -> Result<reqwest::blocking::Response, String> {
-        use reqwest::blocking::Client;
-
         // reqwest blocking Client::new() 默认 30s 总超时 —— reasoning 模型答长问题
         // 轻松超过（症状：error sending request）。默认放宽到 180s，可用
         // 设置配置(会话, "timeout_secs", "N") 调整。
@@ -649,7 +648,7 @@ impl LLM会话 {
             .get("timeout_secs")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(180);
-        let 客户端 = Client::builder()
+        let 客户端 = crate::io::tls_client::http客户端()
             .timeout(std::time::Duration::from_secs(超时秒))
             .build()
             .map_err(|e| format!("HTTP客户端构建失败: {}", e))?;
@@ -757,13 +756,12 @@ impl LLM会话 {
 
     /// 真打网络：POST {base}/embeddings（OpenAI 兼容），返回响应体 Value。
     fn 嵌入发送(&self, 请求体: Value) -> Result<Value, String> {
-        use reqwest::blocking::Client;
         let 超时秒 = self
             .配置
             .get("timeout_secs")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(180);
-        let 客户端 = Client::builder()
+        let 客户端 = crate::io::tls_client::http客户端()
             .timeout(std::time::Duration::from_secs(超时秒))
             .build()
             .map_err(|e| format!("HTTP客户端构建失败: {}", e))?;
