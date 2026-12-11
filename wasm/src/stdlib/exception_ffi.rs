@@ -118,3 +118,18 @@ pub extern "C" fn qi_exc_goroutine_take() -> *mut c_char {
         None => crate::stdlib::qi_str::rc_cstr_from_str(""),
     }
 }
+
+/// wasm 上无 setjmp/longjmp；直接执行 `f(arg)`（抛出会走 `die()`）。
+pub(crate) fn run_catching_qi_exception(
+    f: extern "C" fn(*mut std::os::raw::c_void),
+    arg: *mut std::os::raw::c_void,
+) -> Option<String> {
+    f(arg);
+    None
+}
+
+/// 以零泄漏方式抛出 Rust `String` 异常（wasm 上直接 stage 后退出）。
+pub(crate) fn throw_string_no_leak(err: String) -> ! {
+    LAST_ERROR.with(|e| *e.borrow_mut() = err);
+    die()
+}

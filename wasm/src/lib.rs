@@ -72,6 +72,8 @@ pub mod stdlib {
     pub mod datetime;
     #[path = "../../../src/stdlib/datetime_local.rs"]
     pub mod datetime_local;
+    #[path = "../../../src/stdlib/dict_ffi.rs"]
+    pub mod dict_ffi;
     #[path = "../../../src/stdlib/hashmap.rs"]
     pub mod hashmap;
     #[path = "../../../src/stdlib/json_ffi.rs"]
