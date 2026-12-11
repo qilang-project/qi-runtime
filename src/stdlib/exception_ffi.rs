@@ -298,6 +298,70 @@ pub extern "C" fn qi_exc_clear() {
     LAST_ERROR.with(|e| e.borrow_mut().clear());
 }
 
+#[repr(C, align(16))]
+struct StackJmpBuf([u8; JMP_BUF_SIZE]);
+
+/// 在隔离的异常栈上运行 `f(arg)`（供真协程 executor resume 用）。
+/// 若协程体内有未捕获的 Qi `抛出`，通过 setjmp/longjmp 拦截并返回 `Some(错误消息)`：
+/// - 不会 abort 整个进程，也不依赖 Rust `panic = "unwind"`；
+/// - 隔离并恢复外层调用者的 `EXC_STACK` / `LAST_ERROR`，嵌套驱动执行器不串帧；
+/// - 协程内若发生异常且仍有残留堆分配的 try 帧，在此统一释放。
+pub(crate) fn run_catching_qi_exception(
+    f: extern "C" fn(*mut std::os::raw::c_void),
+    arg: *mut std::os::raw::c_void,
+) -> Option<String> {
+    let saved_stack = EXC_STACK.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let saved_err = LAST_ERROR.with(|e| std::mem::take(&mut *e.borrow_mut()));
+
+    let threw = run_catching_inner(f, arg);
+    let err = if threw {
+        Some(LAST_ERROR.with(|e| std::mem::take(&mut *e.borrow_mut())))
+    } else {
+        None
+    };
+
+    EXC_STACK.with(|s| {
+        let mut stack = s.borrow_mut();
+        for ptr in stack.drain(..) {
+            unsafe { std::alloc::dealloc(ptr, 帧布局()) };
+        }
+        *stack = saved_stack;
+    });
+    LAST_ERROR.with(|e| *e.borrow_mut() = saved_err);
+    err
+}
+
+/// 内层裸函数：**不持有任何堆内存局部变量**，确保 longjmp 跳过栈帧时零泄漏。
+#[inline(never)]
+fn run_catching_inner(
+    f: extern "C" fn(*mut std::os::raw::c_void),
+    arg: *mut std::os::raw::c_void,
+) -> bool {
+    let mut buf = StackJmpBuf([0u8; JMP_BUF_SIZE]);
+    let ptr = buf.0.as_mut_ptr();
+    push_frame(ptr);
+    let rc = unsafe { 平台setjmp(ptr) };
+    if rc == 0 {
+        f(arg);
+    }
+    // 精确移除栈底哨兵帧（它在栈上，绝不 dealloc）
+    EXC_STACK.with(|s| {
+        let mut stack = s.borrow_mut();
+        if let Some(pos) = stack.iter().rposition(|&p| p == ptr) {
+            stack.remove(pos);
+        }
+    });
+    rc != 0
+}
+
+/// 以零泄漏方式抛出 Rust `String` 异常（先 stage 进 LAST_ERROR、释放 CString，再 longjmp）。
+pub(crate) fn throw_string_no_leak(err: String) -> ! {
+    let c = std::ffi::CString::new(err).unwrap_or_default();
+    qi_exc_stage(c.as_ptr());
+    drop(c);
+    qi_exc_throw_staged()
+}
+
 /// 释放 qi_exc_message 返回的字符串（委托 rc_cstr_release：
 /// 非 RC 指针一次性警告后静默泄漏，不崩溃）
 #[no_mangle]

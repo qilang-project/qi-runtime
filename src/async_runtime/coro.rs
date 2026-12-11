@@ -88,8 +88,9 @@ pub struct QiCoro {
     magic: u64,
     hdl: *mut c_void, // LLVM coroutine handle（frame 指针）
     wake_at: u64,     // 恢复时刻（绝对 ms）；0 = 立即就绪
-    done: bool,
-    value: i64, // 完成值（标量位模式）
+    done: AtomicBool,
+    value: i64,                   // 完成值（标量位模式）
+    error: Mutex<Option<String>>, // 未捕获异常消息（等待时重抛）
 }
 
 /// R6：可跨 worker 传递的 QiCoro 指针（frame 任一时刻仅一个 worker 持有 → Send 安全）。
@@ -215,8 +216,9 @@ pub extern "C" fn qi_coro_spawn(hdl: *mut c_void) -> *mut QiCoro {
         magic: CORO_MAGIC,
         hdl,
         wake_at: wake,
-        done: false,
+        done: AtomicBool::new(false),
         value: 0,
+        error: Mutex::new(None),
     }));
     // **关键修复**：协程可能在 ramp 期间就跑到 final suspend（body 无中途挂起点，如通道
     // 未满/未空、无 让出 —— 一路跑完）。此时 handle 已 done，**绝不能再入就绪队列让 worker
@@ -227,7 +229,7 @@ pub extern "C" fn qi_coro_spawn(hdl: *mut c_void) -> *mut QiCoro {
             let v = (o.promise)(hdl);
             unsafe {
                 (*c).value = v;
-                (*c).done = true;
+                (*c).done.store(true, Ordering::Release);
             }
             (o.destroy)(hdl);
             // 已完成的 fire-and-forget 协程：不 LIVE++（无需调度）。若被 await，值已就位。
@@ -351,13 +353,29 @@ fn run_one(c: Cptr) {
     CURRENT.with(|x| x.set(c.0));
     PARKED.with(|p| p.set(false));
     let hdl = unsafe { (*c.0).hdl };
-    (ops.resume)(hdl);
+    let uncaught = crate::stdlib::exception_ffi::run_catching_qi_exception(ops.resume, hdl);
     CURRENT.with(|x| x.set(std::ptr::null_mut()));
+    if let Some(err_msg) = uncaught {
+        // 协程体内未捕获的 `抛出`：销毁 frame 释放 RC 局部，记录错误并标完成，
+        // 供 `等待` 时在调用方重抛，避免直接 SIGABRT 崩进程。
+        (ops.destroy)(hdl);
+        unsafe {
+            *(*c.0).error.lock().unwrap() = Some(err_msg);
+            (*c.0).value = 0;
+            (*c.0).done.store(true, Ordering::Release);
+        }
+        RUNNING.fetch_sub(1, Ordering::AcqRel);
+        if LIVE.fetch_sub(1, Ordering::AcqRel) - 1 <= 0 {
+            SHUTDOWN.store(true, Ordering::Release);
+            CV.notify_all();
+        }
+        return;
+    }
     if (ops.done)(hdl) {
         let v = (ops.promise)(hdl);
         unsafe {
             (*c.0).value = v;
-            (*c.0).done = true;
+            (*c.0).done.store(true, Ordering::Release);
         }
         (ops.destroy)(hdl);
         RUNNING.fetch_sub(1, Ordering::AcqRel);
@@ -530,7 +548,7 @@ pub extern "C" fn qi_coro_run_until_done(c: *mut QiCoro) {
     if c.is_null() {
         return;
     }
-    while !unsafe { (*c).done } {
+    while !unsafe { (*c).done.load(Ordering::Acquire) } {
         if !step() {
             break;
         }
@@ -546,29 +564,36 @@ pub unsafe fn is_coro(p: *const c_void) -> bool {
     !p.is_null() && *(p as *const u64) == CORO_MAGIC
 }
 
-/// 同步 `等待` 一个 coroutine future 的整数值（未完成先驱动）。
+/// 同步 `等待` 一个 coroutine future 的整数值（未完成先驱动；若协程抛异常则在此重抛）。
 ///
 /// # Safety
 /// `c` 必须是有效 QiCoro 指针（或 null）。
 #[no_mangle]
-pub extern "C" fn qi_coro_await_i64(c: *mut QiCoro) -> i64 {
+pub extern "C-unwind" fn qi_coro_await_i64(c: *mut QiCoro) -> i64 {
     if c.is_null() {
         return 0;
     }
     qi_coro_run_until_done(c);
+    if let Some(err) = unsafe { (*c).error.lock().unwrap().clone() } {
+        crate::stdlib::exception_ffi::throw_string_no_leak(err);
+    }
     unsafe { (*c).value }
 }
 
 /// R2：同步 `等待` 返回 RC 指针的 coroutine future —— take 语义（值槽置 0，二次得 null）。
+/// 若协程抛异常则在此重抛。
 ///
 /// # Safety
 /// `c` 必须是有效 QiCoro 指针（或 null）。
 #[no_mangle]
-pub extern "C" fn qi_coro_take_ptr(c: *mut QiCoro) -> *mut u8 {
+pub extern "C-unwind" fn qi_coro_take_ptr(c: *mut QiCoro) -> *mut u8 {
     if c.is_null() {
         return std::ptr::null_mut();
     }
     qi_coro_run_until_done(c);
+    if let Some(err) = unsafe { (*c).error.lock().unwrap().clone() } {
+        crate::stdlib::exception_ffi::throw_string_no_leak(err);
+    }
     unsafe {
         let v = (*c).value;
         (*c).value = 0;
@@ -598,7 +623,7 @@ pub extern "C" fn qi_coro_await_poll(fut: *const c_void) -> i32 {
         return 1;
     }
     if unsafe { is_coro(fut) } {
-        return unsafe { (*(fut as *const QiCoro)).done } as i32;
+        return unsafe { (*(fut as *const QiCoro)).done.load(Ordering::Acquire) } as i32;
     }
     use crate::async_runtime::future::{Future, FutureState};
     let f = unsafe { &*(fut as *const Future) };
@@ -649,7 +674,7 @@ pub use chan::QiCoroChan;
 /// `c` 必须是有效 QiCoro 指针（或 null）。
 #[no_mangle]
 pub extern "C" fn qi_coro_cancel(c: *mut QiCoro) {
-    if c.is_null() || unsafe { (*c).done } {
+    if c.is_null() || unsafe { (*c).done.load(Ordering::Acquire) } {
         return;
     }
     {
@@ -665,8 +690,8 @@ pub extern "C" fn qi_coro_cancel(c: *mut QiCoro) {
     let hdl = unsafe { (*c).hdl };
     (ops.destroy)(hdl);
     unsafe {
-        (*c).done = true;
         (*c).value = 0;
+        (*c).done.store(true, Ordering::Release);
     }
     LIVE.fetch_sub(1, Ordering::AcqRel);
 }
