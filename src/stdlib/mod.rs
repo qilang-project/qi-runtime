@@ -16,6 +16,7 @@ pub mod database_ffi;
 pub mod datetime;
 pub mod datetime_local;
 pub mod debug;
+pub mod dict_ffi;
 pub mod env_ffi;
 pub mod exception_ffi;
 pub mod gui_editor_buf_ffi;

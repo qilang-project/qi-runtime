@@ -39,6 +39,7 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use super::closure_ffi::QI_CLO_MAGIC;
+use super::dict_ffi::QI_DICT_MAGIC;
 use super::qi_str::{IMMORTAL_RC, QI_STR_MAGIC};
 
 // ─────────────────── 泄漏诊断计数器（QI_RC_REPORT=1 时 atexit 报告） ───────────────────
@@ -234,6 +235,8 @@ pub extern "C" fn qi_obj_retain(p: *const u8) {
             super::qi_str::qi_string_retain(p as *const std::os::raw::c_char);
         } else if magic == QI_CLO_MAGIC {
             super::closure_ffi::clo_retain_raw(p);
+        } else if magic == QI_DICT_MAGIC {
+            super::dict_ffi::dict_retain_raw(p);
         } else {
             warn_non_rc_obj_once("qi_obj_retain");
         }
@@ -267,6 +270,9 @@ pub extern "C" fn qi_obj_dec(p: *const u8) -> i64 {
             0
         } else if magic == QI_CLO_MAGIC {
             super::closure_ffi::clo_release_raw(p);
+            0
+        } else if magic == QI_DICT_MAGIC {
+            super::dict_ffi::dict_release_raw(p);
             0
         } else {
             warn_non_rc_obj_once("qi_obj_dec");
@@ -314,6 +320,8 @@ pub extern "C" fn qi_rc_release_any(p: *const u8) {
             super::qi_str::rc_cstr_release(p as *mut std::os::raw::c_char);
         } else if magic == QI_CLO_MAGIC {
             super::closure_ffi::clo_release_raw(p);
+        } else if magic == QI_DICT_MAGIC {
+            super::dict_ffi::dict_release_raw(p);
         }
         // 其余：静默泄漏
     }

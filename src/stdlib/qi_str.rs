@@ -155,6 +155,10 @@ unsafe fn retain_base(base: *const u8) {
             super::closure_ffi::clo_retain_raw(base);
             return;
         }
+        if (*header).magic == super::dict_ffi::QI_DICT_MAGIC {
+            super::dict_ffi::dict_retain_raw(base);
+            return;
+        }
         warn_non_rc_pointer_once();
         return;
     }
@@ -180,6 +184,10 @@ unsafe fn release_base(base: *const u8) {
         }
         if (*header).magic == super::closure_ffi::QI_CLO_MAGIC {
             super::closure_ffi::clo_release_raw(base);
+            return;
+        }
+        if (*header).magic == super::dict_ffi::QI_DICT_MAGIC {
+            super::dict_ffi::dict_release_raw(base);
             return;
         }
         warn_non_rc_pointer_once();
