@@ -2,23 +2,23 @@
 //!
 //! 为 Qi 语言提供 C 接口的加密函数
 
-use super::crypto::{加密操作, 加密模块};
+use super::crypto::{CryptoModule, CryptoOp};
 use super::StdlibValue;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::sync::OnceLock;
 
 // 全局加密模块实例
-static 全局加密模块: OnceLock<加密模块> = OnceLock::new();
+static GLOBAL_CRYPTO_MODULE: OnceLock<CryptoModule> = OnceLock::new();
 
-fn 获取加密模块() -> &'static 加密模块 {
-    全局加密模块.get_or_init(|| 加密模块::创建())
+fn get_crypto_module() -> &'static CryptoModule {
+    GLOBAL_CRYPTO_MODULE.get_or_init(|| CryptoModule::new())
 }
 
 /// 初始化加密模块
 #[no_mangle]
 pub extern "C" fn qi_crypto_init() {
-    let _ = 获取加密模块();
+    let _ = get_crypto_module();
 }
 
 /// MD5 哈希
@@ -32,8 +32,8 @@ pub extern "C" fn qi_crypto_md5(input: *const c_char) -> *mut c_char {
         let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(输入字符串)];
 
-        let 模块 = 获取加密模块();
-        match 模块.执行操作(加密操作::MD5哈希, &参数) {
+        let 模块 = get_crypto_module();
+        match 模块.execute_op(CryptoOp::MD5哈希, &参数) {
             Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
             _ => std::ptr::null_mut(),
         }
@@ -51,8 +51,8 @@ pub extern "C" fn qi_crypto_sha256(input: *const c_char) -> *mut c_char {
         let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(输入字符串)];
 
-        let 模块 = 获取加密模块();
-        match 模块.执行操作(加密操作::SHA256哈希, &参数) {
+        let 模块 = get_crypto_module();
+        match 模块.execute_op(CryptoOp::SHA256哈希, &参数) {
             Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
             _ => std::ptr::null_mut(),
         }
@@ -70,8 +70,8 @@ pub extern "C" fn qi_crypto_sha512(input: *const c_char) -> *mut c_char {
         let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(输入字符串)];
 
-        let 模块 = 获取加密模块();
-        match 模块.执行操作(加密操作::SHA512哈希, &参数) {
+        let 模块 = get_crypto_module();
+        match 模块.execute_op(CryptoOp::SHA512哈希, &参数) {
             Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
             _ => std::ptr::null_mut(),
         }
@@ -89,8 +89,8 @@ pub extern "C" fn qi_crypto_base64_encode(input: *const c_char) -> *mut c_char {
         let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(输入字符串)];
 
-        let 模块 = 获取加密模块();
-        match 模块.执行操作(加密操作::Base64编码, &参数) {
+        let 模块 = get_crypto_module();
+        match 模块.execute_op(CryptoOp::Base64编码, &参数) {
             Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
             _ => std::ptr::null_mut(),
         }
@@ -108,8 +108,8 @@ pub extern "C" fn qi_crypto_base64_decode(input: *const c_char) -> *mut c_char {
         let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(输入字符串)];
 
-        let 模块 = 获取加密模块();
-        match 模块.执行操作(加密操作::Base64解码, &参数) {
+        let 模块 = get_crypto_module();
+        match 模块.execute_op(CryptoOp::Base64解码, &参数) {
             Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
             _ => std::ptr::null_mut(),
         }
@@ -128,8 +128,8 @@ pub extern "C" fn qi_crypto_hmac_sha256(message: *const c_char, key: *const c_ch
         let 密钥 = CStr::from_ptr(key).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(消息), StdlibValue::String(密钥)];
 
-        let 模块 = 获取加密模块();
-        match 模块.执行操作(加密操作::HMAC_SHA256, &参数) {
+        let 模块 = get_crypto_module();
+        match 模块.execute_op(CryptoOp::HMAC_SHA256, &参数) {
             Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
             _ => std::ptr::null_mut(),
         }

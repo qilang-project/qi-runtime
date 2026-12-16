@@ -574,7 +574,7 @@ mod tests {
     /// 位+1 就落在字符中间，`&text[start..]` 当场 non-unwinding panic —— 不是返回错误，
     /// 是直接 abort 掉整个用户程序，栈都展不开。测试一跑就是 exit 134。
     #[test]
-    fn find_from_不因起点落在字符中间而崩() {
+    fn test_find_from_mid_char_safe() {
         let text = CString::new("谁依赖 KV？谁依赖 Graph？").unwrap();
         let search = CString::new("谁依赖").unwrap();
 
@@ -594,7 +594,7 @@ mod tests {
 
     /// 子串从 同样的毛病
     #[test]
-    fn substring_from_不因起点落在字符中间而崩() {
+    fn test_substring_from_mid_char_safe() {
         let text = CString::new("中文字符串").unwrap();
         let len = "中文字符串".len() as i64;
         for i in 0..len {

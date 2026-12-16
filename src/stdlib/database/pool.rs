@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-type 借出连接 = r2d2::PooledConnection<后端管理器>;
+type PooledConn = r2d2::PooledConnection<BackendManager>;
 
 /// 一个事务句柄独占的连接。
 ///
@@ -22,17 +22,17 @@ type 借出连接 = r2d2::PooledConnection<后端管理器>;
 /// 表锁（所有事务被串成一条队），要么把连接从表里摘出来用完再放回（这期间别处看
 /// 这个事务句柄就像「已结束」）。一层薄锁两个问题都没有。
 /// `None` 表示已提交/回滚，连接已归还池子。
-type 事务槽 = Arc<Mutex<Option<借出连接>>>;
+type TxSlot = Arc<Mutex<Option<PooledConn>>>;
 
 /// 池参数。**默认值刻意保守** —— PG 的 `max_connections` 默认才 100，
 /// 一个应用吃掉几十条不礼貌；qi 应用普遍是「一个句柄全局复用」，8 条足够把
 /// 请求并行度撑起来。
-struct 池配置 {
+struct PoolConfig {
     最大连接数: u32,
     获取超时: Duration,
 }
 
-impl Default for 池配置 {
+impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             最大连接数: 8,
@@ -52,8 +52,8 @@ impl Default for 池配置 {
 /// 环境变量没法分别配。`pool_` 前缀的参数在发给驱动**之前**摘掉 ——
 /// postgres / mysql 两个 crate 见到不认识的参数会直接拒连，不摘就连不上。
 /// 其余查询参数（`sslmode`、`connect_timeout`…）原样透传给驱动。
-fn 拆池参数(连接串: &str) -> (String, 池配置) {
-    let mut 配置 = 池配置::default();
+fn strip_pool_params(连接串: &str) -> (String, PoolConfig) {
+    let mut 配置 = PoolConfig::default();
     let Some((前段, 查询)) = 连接串.split_once('?') else {
         return (连接串.to_string(), 配置);
     };
@@ -86,7 +86,7 @@ fn 拆池参数(连接串: &str) -> (String, 池配置) {
 }
 
 /// 只有网络后端进池。判据与 `后端::打开` 的 scheme 分发保持一致。
-fn 是网络连接串(连接串: &str) -> bool {
+fn is_network_dsn(连接串: &str) -> bool {
     let 小写 = 连接串.to_ascii_lowercase();
     小写.starts_with("postgres://")
         || 小写.starts_with("postgresql://")
@@ -95,30 +95,30 @@ fn 是网络连接串(连接串: &str) -> bool {
 
 /// r2d2 的连接管理器。建连接就是走原来那条 `后端::打开`，所以池化没有引入
 /// 第二套连接逻辑（TLS、参数解析、scheme 分发都还是那一份）。
-struct 后端管理器 {
+struct BackendManager {
     连接串: String,
 }
 
-impl r2d2::ManageConnection for 后端管理器 {
-    type Connection = 后端;
-    type Error = 数据库错误;
+impl r2d2::ManageConnection for BackendManager {
+    type Connection = DbBackend;
+    type Error = DbError;
 
-    fn connect(&self) -> Result<后端, 数据库错误> {
-        后端::打开(&self.连接串)
+    fn connect(&self) -> Result<DbBackend, DbError> {
+        DbBackend::open(&self.连接串)
     }
 
-    fn is_valid(&self, 连接: &mut 后端) -> Result<(), 数据库错误> {
-        连接.探活()
+    fn is_valid(&self, 连接: &mut DbBackend) -> Result<(), DbError> {
+        连接.ping()
     }
 
-    fn has_broken(&self, 连接: &mut 后端) -> bool {
-        连接.已断开()
+    fn has_broken(&self, 连接: &mut DbBackend) -> bool {
+        连接.is_broken()
     }
 }
 
 /// 一个 qi 库句柄背后的池。
-struct 网络池 {
-    池: r2d2::Pool<后端管理器>,
+struct NetPool {
+    池: r2d2::Pool<BackendManager>,
     名称: &'static str,
     /// 旧 API（`开始事务` → `执行` → `提交`）钉住的那条连接。
     ///
@@ -126,19 +126,19 @@ struct 网络池 {
     /// 物理连接：BEGIN 在连接 A、INSERT 跑到连接 B、COMMIT 又在连接 C 的话，
     /// 数据静默写错还不报错。所以这条连接被独占到提交/回滚为止，期间整个句柄的
     /// 无参 `执行/查询` 都走它 —— 与池化前逐字节同义。
-    连接级事务: Mutex<Option<借出连接>>,
+    连接级事务: Mutex<Option<PooledConn>>,
     /// 新 API（`开启事务` → `事务执行参数` → `提交事务`）：事务句柄 → 独占的连接。
     /// 与旧 API 不同，这些事务**彼此并行**，各占一条连接 —— 这正是池化的目的
     /// （qi-web 每个请求一个事务，池化前它们全排在唯一那条连接上）。
-    事务表: Mutex<HashMap<i64, 事务槽>>,
+    事务表: Mutex<HashMap<i64, TxSlot>>,
     /// 「最后插入 id」在三家后端都是**会话态**（rowid / lastval() / LAST_INSERT_ID()），
     /// 一池多连接之后再问哪条连接都可能答错，所以在句柄这层记住写语句刚返回的那个值。
     最后插入: AtomicI64,
 }
 
-impl 网络池 {
-    fn 新建(连接串: &str) -> Result<网络池, 数据库错误> {
-        let (干净串, 配置) = 拆池参数(连接串);
+impl NetPool {
+    fn new(连接串: &str) -> Result<NetPool, DbError> {
+        let (干净串, 配置) = strip_pool_params(连接串);
         let 名称 = if 干净串.to_ascii_lowercase().starts_with("mysql://") {
             "mysql"
         } else {
@@ -155,12 +155,12 @@ impl 网络池 {
             // 借出前探活：服务端重启 / idle timeout 之后池里会留僵尸连接，
             // 不探活就是把「连接已关闭」直接甩给业务。
             .test_on_check_out(true)
-            .build(后端管理器 {
+            .build(BackendManager {
                 连接串: 干净串
             })
-            .map_err(|错误| 数据库错误::新(format!("连接池初始化失败: {错误}")))?;
+            .map_err(|错误| DbError::new(format!("连接池初始化失败: {错误}")))?;
 
-        Ok(网络池 {
+        Ok(NetPool {
             池,
             名称,
             连接级事务: Mutex::new(None),
@@ -169,102 +169,100 @@ impl 网络池 {
         })
     }
 
-    fn 名称(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         self.名称
     }
 
-    fn 借出(&self) -> Result<借出连接, 数据库错误> {
+    fn checkout(&self) -> Result<PooledConn, DbError> {
         self.池
             .get()
-            .map_err(|错误| 数据库错误::新(format!("从连接池取连接失败: {错误}")))
+            .map_err(|错误| DbError::new(format!("从连接池取连接失败: {错误}")))
     }
 
     /// 0 表示这条语句没产生自增主键（或这条物理连接压根没插过），
     /// 写进去只会把上一次的真值冲掉。
-    fn 记住插入id(&self, 编号: i64) {
+    fn record_last_insert_id(&self, 编号: i64) {
         if 编号 != 0 {
             self.最后插入.store(编号, Ordering::Relaxed);
         }
     }
 
     /// 无参语句的落点：连接级事务开着就走钉住的那条，否则临时借一条。
-    fn 在钉住或借出的连接上<T>(
+    fn with_pinned_or_pooled<T>(
         &self,
-        操作: impl FnOnce(&mut 后端) -> Result<T, 数据库错误>,
-    ) -> Result<T, 数据库错误> {
+        操作: impl FnOnce(&mut DbBackend) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
         let mut 钉住 = self.连接级事务.lock().unwrap();
         if let Some(连接) = 钉住.as_mut() {
             return 操作(连接);
         }
         drop(钉住);
-        let mut 连接 = self.借出()?;
+        let mut 连接 = self.checkout()?;
         操作(&mut 连接)
     }
 
-    fn 执行(&self, sql: &str) -> Result<usize, 数据库错误> {
-        let (行数, 编号) = self.在钉住或借出的连接上(|连接| {
-            let 行数 = 连接.执行(sql)?;
-            Ok((行数, 连接.最后插入id()))
+    fn exec(&self, sql: &str) -> Result<usize, DbError> {
+        let (行数, 编号) = self.with_pinned_or_pooled(|连接| {
+            let 行数 = 连接.exec(sql)?;
+            Ok((行数, 连接.last_insert_id()))
         })?;
-        self.记住插入id(编号);
+        self.record_last_insert_id(编号);
         Ok(行数)
     }
 
-    fn 查询(&self, sql: &str) -> Result<String, 数据库错误> {
-        self.在钉住或借出的连接上(|连接| 连接.查询(sql, &[]))
+    fn query(&self, sql: &str) -> Result<String, DbError> {
+        self.with_pinned_or_pooled(|连接| 连接.query(sql, &[]))
     }
 
     /// 参数化语句在连接级事务期间一律拒绝 —— 与池化前的单连接语义一字不差
     /// （`ConnectionState.active_transaction.is_some()` 时直接失败）。
-    fn 拒绝连接级事务(&self) -> Result<(), 数据库错误> {
+    fn reject_conn_tx(&self) -> Result<(), DbError> {
         if self.连接级事务.lock().unwrap().is_some() {
-            return Err(数据库错误::新("数据库连接正被事务占用"));
+            return Err(DbError::new("数据库连接正被事务占用"));
         }
         Ok(())
     }
 
-    fn 执行参数(
-        &self, sql: &str, 参数: &[参数值]
-    ) -> Result<(usize, i64), 数据库错误> {
-        self.拒绝连接级事务()?;
-        let mut 连接 = self.借出()?;
-        let 结果 = 连接.执行参数(sql, 参数)?;
-        self.记住插入id(结果.1);
+    fn exec_params(&self, sql: &str, 参数: &[ParamValue]) -> Result<(usize, i64), DbError> {
+        self.reject_conn_tx()?;
+        let mut 连接 = self.checkout()?;
+        let 结果 = 连接.exec_params(sql, 参数)?;
+        self.record_last_insert_id(结果.1);
         Ok(结果)
     }
 
-    fn 查询参数(&self, sql: &str, 参数: &[参数值]) -> Result<String, 数据库错误> {
-        self.拒绝连接级事务()?;
-        let mut 连接 = self.借出()?;
-        连接.查询(sql, 参数)
+    fn query_params(&self, sql: &str, 参数: &[ParamValue]) -> Result<String, DbError> {
+        self.reject_conn_tx()?;
+        let mut 连接 = self.checkout()?;
+        连接.query(sql, 参数)
     }
 
-    fn 最后插入id(&self) -> i64 {
+    fn last_insert_id(&self) -> i64 {
         self.最后插入.load(Ordering::Relaxed)
     }
 
     // ── 旧 API：事务开在连接句柄上 ──────────────────────────────────────────
 
-    fn 开始连接级事务(&self) -> Result<(), 数据库错误> {
+    fn begin_conn_tx(&self) -> Result<(), DbError> {
         let mut 钉住 = self.连接级事务.lock().unwrap();
         if 钉住.is_some() {
-            return Err(数据库错误::新("连接上已有活动事务"));
+            return Err(DbError::new("连接上已有活动事务"));
         }
         if !self.事务表.lock().unwrap().is_empty() {
-            return Err(数据库错误::新("连接正被事务句柄占用"));
+            return Err(DbError::new("连接正被事务句柄占用"));
         }
-        let mut 连接 = self.借出()?;
-        连接.事务(事务动作::开始)?;
+        let mut 连接 = self.checkout()?;
+        连接.run_tx(TxAction::开始)?;
         *钉住 = Some(连接);
         Ok(())
     }
 
-    fn 结束连接级事务(&self, 动作: 事务动作) -> Result<(), 数据库错误> {
+    fn end_conn_tx(&self, 动作: TxAction) -> Result<(), DbError> {
         let mut 钉住 = self.连接级事务.lock().unwrap();
         let Some(连接) = 钉住.as_mut() else {
-            return Err(数据库错误::新("连接上没有活动事务"));
+            return Err(DbError::new("连接上没有活动事务"));
         };
-        连接.事务(动作)?;
+        连接.run_tx(动作)?;
         // 成功才归还；失败时保持钉住（与单连接一致：提交失败不清 active_transaction，
         // 调用方还能回滚）。
         钉住.take();
@@ -273,12 +271,12 @@ impl 网络池 {
 
     // ── 新 API：事务句柄独占一条连接 ────────────────────────────────────────
 
-    fn 开启事务(&self, 事务号: i64) -> Result<(), 数据库错误> {
+    fn begin_tx(&self, 事务号: i64) -> Result<(), DbError> {
         if self.连接级事务.lock().unwrap().is_some() {
-            return Err(数据库错误::新("连接正被连接级事务占用"));
+            return Err(DbError::new("连接正被连接级事务占用"));
         }
-        let mut 连接 = self.借出()?;
-        连接.事务(事务动作::独占开始)?;
+        let mut 连接 = self.checkout()?;
+        连接.run_tx(TxAction::独占开始)?;
         self.事务表
             .lock()
             .unwrap()
@@ -286,71 +284,71 @@ impl 网络池 {
         Ok(())
     }
 
-    fn 取事务槽(&self, 事务号: i64) -> Result<事务槽, 数据库错误> {
+    fn get_tx_slot(&self, 事务号: i64) -> Result<TxSlot, DbError> {
         self.事务表
             .lock()
             .unwrap()
             .get(&事务号)
             .cloned()
-            .ok_or_else(|| 数据库错误::新("事务句柄无效"))
+            .ok_or_else(|| DbError::new("事务句柄无效"))
     }
 
-    fn 事务执行参数(
+    fn tx_exec_params(
         &self,
         事务号: i64,
         sql: &str,
-        参数: &[参数值],
-    ) -> Result<(usize, i64), 数据库错误> {
-        let 槽 = self.取事务槽(事务号)?;
+        参数: &[ParamValue],
+    ) -> Result<(usize, i64), DbError> {
+        let 槽 = self.get_tx_slot(事务号)?;
         let mut 守 = 槽.lock().unwrap();
-        let 连接 = 守.as_mut().ok_or_else(|| 数据库错误::新("事务已结束"))?;
-        let 结果 = 连接.执行参数(sql, 参数)?;
+        let 连接 = 守.as_mut().ok_or_else(|| DbError::new("事务已结束"))?;
+        let 结果 = 连接.exec_params(sql, 参数)?;
         drop(守);
-        self.记住插入id(结果.1);
+        self.record_last_insert_id(结果.1);
         Ok(结果)
     }
 
-    fn 事务查询参数(
+    fn tx_query_params(
         &self,
         事务号: i64,
         sql: &str,
-        参数: &[参数值],
-    ) -> Result<String, 数据库错误> {
-        let 槽 = self.取事务槽(事务号)?;
+        参数: &[ParamValue],
+    ) -> Result<String, DbError> {
+        let 槽 = self.get_tx_slot(事务号)?;
         let mut 守 = 槽.lock().unwrap();
-        let 连接 = 守.as_mut().ok_or_else(|| 数据库错误::新("事务已结束"))?;
-        连接.查询(sql, 参数)
+        let 连接 = 守.as_mut().ok_or_else(|| DbError::new("事务已结束"))?;
+        连接.query(sql, 参数)
     }
 
-    fn 结束事务(&self, 事务号: i64, 动作: 事务动作) -> Result<(), 数据库错误> {
+    fn end_tx(&self, 事务号: i64, 动作: TxAction) -> Result<(), DbError> {
         let 槽 = self
             .事务表
             .lock()
             .unwrap()
             .remove(&事务号)
-            .ok_or_else(|| 数据库错误::新("事务句柄无效"))?;
+            .ok_or_else(|| DbError::new("事务句柄无效"))?;
         let mut 守 = 槽.lock().unwrap();
-        let mut 连接 = 守.take().ok_or_else(|| 数据库错误::新("事务已结束"))?;
-        let 结果 = 连接.事务(动作);
+        let mut 连接 = 守.take().ok_or_else(|| DbError::new("事务已结束"))?;
+        let 结果 = 连接.run_tx(动作);
         // 提交失败的连接可能还挂着事务，直接还回池子会污染下一个借它的人。
         if 结果.is_err() {
-            let _ = 连接.事务(事务动作::回滚);
+            let _ = 连接.run_tx(TxAction::回滚);
         }
         结果 // 连接 在此 drop —— 归还池子
     }
 
     /// 关闭句柄：把所有被事务独占的连接回滚并还回池子（否则池子慢慢漏干），
     /// 返回需要作废的事务句柄号。
-    fn 关闭(&self) -> Vec<i64> {
+    fn close(&self) -> Vec<i64> {
         if let Some(mut 连接) = self.连接级事务.lock().unwrap().take() {
-            let _ = 连接.事务(事务动作::回滚);
+            let _ = 连接.run_tx(TxAction::回滚);
         }
         let 事务表 = std::mem::take(&mut *self.事务表.lock().unwrap());
         事务表
             .into_iter()
             .map(|(事务号, 槽)| {
                 if let Some(mut 连接) = 槽.lock().unwrap().take() {
-                    let _ = 连接.事务(事务动作::回滚);
+                    let _ = 连接.run_tx(TxAction::回滚);
                 }
                 事务号
             })

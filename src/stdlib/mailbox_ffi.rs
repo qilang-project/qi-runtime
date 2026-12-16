@@ -25,34 +25,37 @@ use std::time::{Duration, Instant};
 ///
 /// 满了之后**拒收新消息**（投递返回 0），而不是丢最老的：邮箱堆积说明消费方卡住了，
 /// 静默丢消息只会把问题挪到更难查的地方，让投递方自己知道推不进去。
-const 邮箱上限: usize = 4096;
+const MAILBOX_LIMIT: usize = 4096;
 
-struct 邮箱 {
+struct Mailbox {
     队: Mutex<VecDeque<(String, String)>>,
 }
 
 /// 句柄从 900000 起，和 WS(1000+)/TCP 句柄错开，混用时一眼能看出是谁。
-static 句柄计数器: AtomicI64 = AtomicI64::new(900_000);
-static 邮箱池: OnceLock<Mutex<HashMap<i64, Arc<邮箱>>>> = OnceLock::new();
+static HANDLE_COUNTER: AtomicI64 = AtomicI64::new(900_000);
+static MAILBOX_POOL: OnceLock<Mutex<HashMap<i64, Arc<Mailbox>>>> = OnceLock::new();
 
-fn 取池() -> &'static Mutex<HashMap<i64, Arc<邮箱>>> {
-    邮箱池.get_or_init(|| Mutex::new(HashMap::new()))
+fn get_mailbox_pool() -> &'static Mutex<HashMap<i64, Arc<Mailbox>>> {
+    MAILBOX_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 池里存活的邮箱数（给 进程统计 用）
 pub fn live_mailbox_count() -> i64 {
-    取池().lock().map(|m| m.len() as i64).unwrap_or(0)
+    get_mailbox_pool()
+        .lock()
+        .map(|m| m.len() as i64)
+        .unwrap_or(0)
 }
 
-fn 取邮箱(句柄: i64) -> Option<Arc<邮箱>> {
-    取池()
+fn get_mailbox(句柄: i64) -> Option<Arc<Mailbox>> {
+    get_mailbox_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&句柄)
         .cloned()
 }
 
-fn 读C串(p: *const c_char) -> String {
+fn read_c_str(p: *const c_char) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -62,13 +65,16 @@ fn 读C串(p: *const c_char) -> String {
 /// 新建一个邮箱，返回句柄（永不复用）。
 #[no_mangle]
 pub extern "C" fn qi_mailbox_create() -> i64 {
-    let 句柄 = 句柄计数器.fetch_add(1, Ordering::SeqCst);
-    取池().lock().unwrap_or_else(|e| e.into_inner()).insert(
-        句柄,
-        Arc::new(邮箱 {
-            队: Mutex::new(VecDeque::new()),
-        }),
-    );
+    let 句柄 = HANDLE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    get_mailbox_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            句柄,
+            Arc::new(Mailbox {
+                队: Mutex::new(VecDeque::new()),
+            }),
+        );
     句柄
 }
 
@@ -77,14 +83,14 @@ pub extern "C" fn qi_mailbox_create() -> i64 {
 pub extern "C" fn qi_mailbox_post(
     句柄: i64, 名字: *const c_char, 载荷: *const c_char
 ) -> i64 {
-    let Some(mb) = 取邮箱(句柄) else {
+    let Some(mb) = get_mailbox(句柄) else {
         return 0;
     };
     let mut 队 = mb.队.lock().unwrap_or_else(|e| e.into_inner());
-    if 队.len() >= 邮箱上限 {
+    if 队.len() >= MAILBOX_LIMIT {
         return 0;
     }
-    队.push_back((读C串(名字), 读C串(载荷)));
+    队.push_back((read_c_str(名字), read_c_str(载荷)));
     1
 }
 
@@ -92,7 +98,7 @@ pub extern "C" fn qi_mailbox_post(
 /// 邮箱空或已关闭返回空串 —— 空串不是合法消息，调用方据此判断「没了」。
 #[no_mangle]
 pub extern "C" fn qi_mailbox_take(句柄: i64) -> *mut c_char {
-    let Some(mb) = 取邮箱(句柄) else {
+    let Some(mb) = get_mailbox(句柄) else {
         return crate::stdlib::qi_str::rc_cstr_from_str("");
     };
     let 取出 = {
@@ -111,7 +117,7 @@ pub extern "C" fn qi_mailbox_take(句柄: i64) -> *mut c_char {
 /// 当前积压条数（已关闭的邮箱返回 0）
 #[no_mangle]
 pub extern "C" fn qi_mailbox_count(句柄: i64) -> i64 {
-    match 取邮箱(句柄) {
+    match get_mailbox(句柄) {
         Some(mb) => mb.队.lock().unwrap_or_else(|e| e.into_inner()).len() as i64,
         None => 0,
     }
@@ -123,7 +129,7 @@ pub extern "C" fn qi_mailbox_count(句柄: i64) -> i64 {
 /// 所以迟到的投递绝不会误伤后来新建的邮箱。
 #[no_mangle]
 pub extern "C" fn qi_mailbox_close(句柄: i64) -> i64 {
-    match 取池()
+    match get_mailbox_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&句柄)
@@ -139,21 +145,21 @@ pub extern "C" fn qi_mailbox_close(句柄: i64) -> i64 {
 // 一个每秒 tick 的时钟页面开 100 个连接就是 100 根线程在睡觉，
 // 而这里始终是 1 根，睡到最近一个到期时刻醒一次。
 
-struct 定时项 {
+struct TimerEntry {
     到期: Instant,
     序号: u64, // 同一时刻到期时保持投递顺序（Instant 相同时按先来后到）
-    邮箱: i64,
+    Mailbox: i64,
     名字: String,
     载荷: String,
 }
 
-impl PartialEq for 定时项 {
+impl PartialEq for TimerEntry {
     fn eq(&self, 另: &Self) -> bool {
         self.到期 == 另.到期 && self.序号 == 另.序号
     }
 }
-impl Eq for 定时项 {}
-impl Ord for 定时项 {
+impl Eq for TimerEntry {}
+impl Ord for TimerEntry {
     fn cmp(&self, 另: &Self) -> std::cmp::Ordering {
         // BinaryHeap 是大顶堆，这里反过来 → 堆顶是最早到期的
         另.到期
@@ -161,36 +167,36 @@ impl Ord for 定时项 {
             .then_with(|| 另.序号.cmp(&self.序号))
     }
 }
-impl PartialOrd for 定时项 {
+impl PartialOrd for TimerEntry {
     fn partial_cmp(&self, 另: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(另))
     }
 }
 
-struct 定时器 {
-    堆: Mutex<BinaryHeap<定时项>>,
+struct TimerWheel {
+    堆: Mutex<BinaryHeap<TimerEntry>>,
     有事: Condvar,
 }
 
-static 定时器实例: OnceLock<Arc<定时器>> = OnceLock::new();
-static 定时序号: AtomicI64 = AtomicI64::new(0);
+static TIMER_INSTANCE: OnceLock<Arc<TimerWheel>> = OnceLock::new();
+static TIMER_SEQ: AtomicI64 = AtomicI64::new(0);
 
-fn 取定时器() -> &'static Arc<定时器> {
-    定时器实例.get_or_init(|| {
-        let 它 = Arc::new(定时器 {
+fn get_timer() -> &'static Arc<TimerWheel> {
+    TIMER_INSTANCE.get_or_init(|| {
+        let 它 = Arc::new(TimerWheel {
             堆: Mutex::new(BinaryHeap::new()),
             有事: Condvar::new(),
         });
         let 线程用 = Arc::clone(&它);
         std::thread::Builder::new()
             .name("qi-邮箱定时".to_string())
-            .spawn(move || 定时循环(线程用))
+            .spawn(move || timer_loop(线程用))
             .ok();
         它
     })
 }
 
-fn 定时循环(它: Arc<定时器>) {
+fn timer_loop(它: Arc<TimerWheel>) {
     let mut 堆 = 它.堆.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let 现在 = Instant::now();
@@ -200,7 +206,7 @@ fn 定时循环(它: Arc<定时器>) {
             drop(堆);
             let 名字 = std::ffi::CString::new(项.名字).unwrap_or_default();
             let 载荷 = std::ffi::CString::new(项.载荷).unwrap_or_default();
-            qi_mailbox_post(项.邮箱, 名字.as_ptr(), 载荷.as_ptr());
+            qi_mailbox_post(项.Mailbox, 名字.as_ptr(), 载荷.as_ptr());
             堆 = 它.堆.lock().unwrap_or_else(|e| e.into_inner());
             continue;
         }
@@ -230,13 +236,13 @@ pub extern "C" fn qi_mailbox_post_after(
     名字: *const c_char,
     载荷: *const c_char,
 ) -> i64 {
-    let 它 = 取定时器();
-    let 项 = 定时项 {
+    let 它 = get_timer();
+    let 项 = TimerEntry {
         到期: Instant::now() + Duration::from_millis(延迟毫秒.max(0) as u64),
-        序号: 定时序号.fetch_add(1, Ordering::SeqCst) as u64,
-        邮箱: 句柄,
-        名字: 读C串(名字),
-        载荷: 读C串(载荷),
+        序号: TIMER_SEQ.fetch_add(1, Ordering::SeqCst) as u64,
+        Mailbox: 句柄,
+        名字: read_c_str(名字),
+        载荷: read_c_str(载荷),
     };
     {
         let mut 堆 = 它.堆.lock().unwrap_or_else(|e| e.into_inner());
@@ -252,34 +258,34 @@ mod tests {
     use super::*;
     use std::ffi::CString;
 
-    fn 投(句柄: i64, 名: &str, 载: &str) -> i64 {
+    fn push(句柄: i64, 名: &str, 载: &str) -> i64 {
         let n = CString::new(名).unwrap();
         let p = CString::new(载).unwrap();
         qi_mailbox_post(句柄, n.as_ptr(), p.as_ptr())
     }
 
-    fn 取(句柄: i64) -> String {
+    fn pop(句柄: i64) -> String {
         let p = qi_mailbox_take(句柄);
         unsafe { CStr::from_ptr(p).to_string_lossy().to_string() }
     }
 
     #[test]
-    fn 先进先出() {
+    fn test_fifo() {
         let mb = qi_mailbox_create();
-        assert_eq!(投(mb, "一", "{}"), 1);
-        assert_eq!(投(mb, "二", "{}"), 1);
+        assert_eq!(push(mb, "一", "{}"), 1);
+        assert_eq!(push(mb, "二", "{}"), 1);
         assert_eq!(qi_mailbox_count(mb), 2);
-        assert!(取(mb).contains("\"一\""));
-        assert!(取(mb).contains("\"二\""));
-        assert_eq!(取(mb), "");
+        assert!(pop(mb).contains("\"一\""));
+        assert!(pop(mb).contains("\"二\""));
+        assert_eq!(pop(mb), "");
         qi_mailbox_close(mb);
     }
 
     #[test]
-    fn 载荷当字符串放_引号不会破坏帧() {
+    fn test_payload_quotes_preserved() {
         let mb = qi_mailbox_create();
-        投(mb, "回答", r#"{"文本":"他说\"好\""}"#);
-        let 文本 = 取(mb);
+        push(mb, "回答", r#"{"文本":"他说\"好\""}"#);
+        let 文本 = pop(mb);
         let 值: serde_json::Value = serde_json::from_str(&文本).expect("必须是合法 JSON");
         assert_eq!(值["m"], "回答");
         assert_eq!(值["p"], r#"{"文本":"他说\"好\""}"#);
@@ -287,16 +293,16 @@ mod tests {
     }
 
     #[test]
-    fn 关闭后投递失败而不是崩() {
+    fn test_send_after_close_fails() {
         let mb = qi_mailbox_create();
         assert_eq!(qi_mailbox_close(mb), 1);
-        assert_eq!(投(mb, "迟到的定时器", "{}"), 0);
-        assert_eq!(取(mb), "");
+        assert_eq!(push(mb, "迟到的定时器", "{}"), 0);
+        assert_eq!(pop(mb), "");
         assert_eq!(qi_mailbox_count(mb), 0);
     }
 
     #[test]
-    fn 句柄不复用_关掉再建拿到的是新号() {
+    fn test_handle_not_reused() {
         let 甲 = qi_mailbox_create();
         qi_mailbox_close(甲);
         let 乙 = qi_mailbox_create();
@@ -304,18 +310,18 @@ mod tests {
     }
 
     #[test]
-    fn 满了拒收而不是丢老的() {
+    fn test_full_rejects_new() {
         let mb = qi_mailbox_create();
-        for i in 0..邮箱上限 {
-            assert_eq!(投(mb, &format!("第{i}"), "{}"), 1);
+        for i in 0..MAILBOX_LIMIT {
+            assert_eq!(push(mb, &format!("第{i}"), "{}"), 1);
         }
-        assert_eq!(投(mb, "溢出", "{}"), 0);
-        assert!(取(mb).contains("第0"), "最老的那条要还在");
+        assert_eq!(push(mb, "溢出", "{}"), 0);
+        assert!(pop(mb).contains("第0"), "最老的那条要还在");
         qi_mailbox_close(mb);
     }
 
     #[test]
-    fn 定时投递按到期先后() {
+    fn test_timed_delivery_order() {
         let mb = qi_mailbox_create();
         let 名慢 = CString::new("慢").unwrap();
         let 名快 = CString::new("快").unwrap();
@@ -323,13 +329,13 @@ mod tests {
         qi_mailbox_post_after(mb, 120, 名慢.as_ptr(), 空.as_ptr());
         qi_mailbox_post_after(mb, 10, 名快.as_ptr(), 空.as_ptr());
         std::thread::sleep(Duration::from_millis(300));
-        assert!(取(mb).contains("快"), "后排但更早到期的要先出来");
-        assert!(取(mb).contains("慢"));
+        assert!(pop(mb).contains("快"), "后排但更早到期的要先出来");
+        assert!(pop(mb).contains("慢"));
         qi_mailbox_close(mb);
     }
 
     #[test]
-    fn 定时到期时邮箱已关_安静丢弃() {
+    fn test_timer_drops_closed_mailbox() {
         let mb = qi_mailbox_create();
         let 名 = CString::new("tick").unwrap();
         let 空 = CString::new("{}").unwrap();

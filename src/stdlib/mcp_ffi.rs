@@ -15,12 +15,13 @@ use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 
 use super::mcp::{
-    MCP工具, MCP提示, MCP服务器, MCP服务器模块, MCP服务器配置, MCP资源, 工具参数, 资源类型,
+    McpPrompt, McpResource, McpServer, McpServerConfig, McpServerModule, McpTool, ResourceKind,
+    ToolParam,
 };
 
 // MCP 服务器池
-static MCP服务器池: OnceLock<Mutex<HashMap<i64, MCP服务器>>> = OnceLock::new();
-static 服务器计数器: OnceLock<Mutex<i64>> = OnceLock::new();
+static MCP_SERVER_POOL: OnceLock<Mutex<HashMap<i64, McpServer>>> = OnceLock::new();
+static SERVER_COUNTER: OnceLock<Mutex<i64>> = OnceLock::new();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // P2: 服务器→客户端推送通道
@@ -30,7 +31,7 @@ static 服务器计数器: OnceLock<Mutex<i64>> = OnceLock::new();
 /// 保护 stdout 不被并发写穿插。
 static STDIO_WRITER: OnceLock<Mutex<Option<Box<dyn Write + Send>>>> = OnceLock::new();
 
-fn 获取stdio写锁() -> &'static Mutex<Option<Box<dyn Write + Send>>> {
+fn get_stdio_write_lock() -> &'static Mutex<Option<Box<dyn Write + Send>>> {
     STDIO_WRITER.get_or_init(|| Mutex::new(None))
 }
 
@@ -38,14 +39,14 @@ fn 获取stdio写锁() -> &'static Mutex<Option<Box<dyn Write + Send>>> {
 /// 客户端 GET /mcp 时注册；连接断开时移除。
 static HTTP_SSE_CHANNELS: OnceLock<Mutex<HashMap<String, mpsc::Sender<String>>>> = OnceLock::new();
 
-fn 获取sse通道注册表() -> &'static Mutex<HashMap<String, mpsc::Sender<String>>> {
+fn get_sse_channel_registry() -> &'static Mutex<HashMap<String, mpsc::Sender<String>>> {
     HTTP_SSE_CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 向 stdio 客户端发送一条 JSON-RPC 通知（无 id）
-fn 发送stdio通知(notification: &JsonValue) -> bool {
+fn send_stdio_notification(notification: &JsonValue) -> bool {
     let line = notification.to_string();
-    let mut guard = 获取stdio写锁().lock().unwrap();
+    let mut guard = get_stdio_write_lock().lock().unwrap();
     if let Some(w) = guard.as_mut() {
         if writeln!(w, "{}", line).is_ok() {
             let _ = w.flush();
@@ -61,10 +62,10 @@ fn 发送stdio通知(notification: &JsonValue) -> bool {
 }
 
 /// 向所有活跃 SSE 会话推送一条通知
-fn 发送http通知(notification: &JsonValue) {
+fn send_http_notification(notification: &JsonValue) {
     let line = notification.to_string();
     let sse_data = format!("event: message\ndata: {}\n\n", line);
-    let mut reg = 获取sse通道注册表().lock().unwrap();
+    let mut reg = get_sse_channel_registry().lock().unwrap();
     let mut dead: Vec<String> = Vec::new();
     for (sid, tx) in reg.iter() {
         if tx.send(sse_data.clone()).is_err() {
@@ -79,17 +80,17 @@ fn 发送http通知(notification: &JsonValue) {
 }
 
 /// 向所有传输推送通知
-fn 广播通知(notification: &JsonValue) {
-    发送stdio通知(notification);
-    发送http通知(notification);
+fn broadcast_notification(notification: &JsonValue) {
+    send_stdio_notification(notification);
+    send_http_notification(notification);
 }
 
-fn 获取服务器池() -> &'static Mutex<HashMap<i64, MCP服务器>> {
-    MCP服务器池.get_or_init(|| Mutex::new(HashMap::new()))
+fn get_server_pool() -> &'static Mutex<HashMap<i64, McpServer>> {
+    MCP_SERVER_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn 获取服务器计数器() -> &'static Mutex<i64> {
-    服务器计数器.get_or_init(|| Mutex::new(0))
+fn get_server_counter() -> &'static Mutex<i64> {
+    SERVER_COUNTER.get_or_init(|| Mutex::new(0))
 }
 
 /// 创建MCP服务器
@@ -119,23 +120,23 @@ pub extern "C" fn qi_mcp_create_server(
             Some(CStr::from_ptr(description).to_string_lossy().to_string())
         };
 
-        let 配置 = MCP服务器配置 {
+        let 配置 = McpServerConfig {
             名称,
             版本,
             描述,
             协议版本: "2025-06-18".to_string(),
         };
 
-        let 模块 = MCP服务器模块::创建();
-        let 服务器 = 模块.创建服务器(Some(配置));
+        let 模块 = McpServerModule::new();
+        let 服务器 = 模块.create_server(Some(配置));
 
         // 生成新的服务器ID
-        let mut 计数器 = 获取服务器计数器().lock().unwrap();
+        let mut 计数器 = get_server_counter().lock().unwrap();
         *计数器 += 1;
         let 服务器ID = *计数器;
 
         // 存储服务器
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         服务器池.insert(服务器ID, 服务器);
 
         服务器ID
@@ -166,11 +167,11 @@ pub extern "C" fn qi_mcp_register_tool(
             .to_string_lossy()
             .to_string();
 
-        let 工具 = MCP工具::创建(名称, 描述);
+        let 工具 = McpTool::new(名称, 描述);
 
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.注册工具(工具) {
+            match 服务器.register_tool(工具) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -219,11 +220,11 @@ pub extern "C" fn qi_mcp_add_tool_parameter(
             .to_string();
         let 是否必需 = required != 0;
 
-        let 参数 = 工具参数::创建(参数名, 参数类型, 参数描述, 是否必需);
+        let 参数 = ToolParam::new(参数名, 参数类型, 参数描述, 是否必需);
 
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.为工具添加参数(&工具名, 参数) {
+            match 服务器.add_tool_param(&工具名, 参数) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -263,17 +264,17 @@ pub extern "C" fn qi_mcp_register_resource(
             .to_string();
 
         let 类型 = match resource_type {
-            0 => 资源类型::文本,
-            1 => 资源类型::二进制,
-            2 => 资源类型::JSON,
+            0 => ResourceKind::文本,
+            1 => ResourceKind::二进制,
+            2 => ResourceKind::JSON,
             _ => return -1,
         };
 
-        let 资源 = MCP资源::创建(uri, 名称, 描述, 类型);
+        let 资源 = McpResource::new(uri, 名称, 描述, 类型);
 
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.注册资源(资源) {
+            match 服务器.register_resource(资源) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -312,11 +313,11 @@ pub extern "C" fn qi_mcp_register_prompt(
             .to_string_lossy()
             .to_string();
 
-        let 提示 = MCP提示::创建(名称, 描述, 模板);
+        let 提示 = McpPrompt::new(名称, 描述, 模板);
 
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.注册提示(提示) {
+            match 服务器.register_prompt(提示) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -334,9 +335,9 @@ pub extern "C" fn qi_mcp_register_prompt(
 /// 返回: 0 成功, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_start_server(server_id: i64) -> i32 {
-    let mut 服务器池 = 获取服务器池().lock().unwrap();
+    let mut 服务器池 = get_server_pool().lock().unwrap();
     if let Some(服务器) = 服务器池.get_mut(&server_id) {
-        match 服务器.启动() {
+        match 服务器.start() {
             Ok(_) => 0,
             Err(_) => -1,
         }
@@ -353,9 +354,9 @@ pub extern "C" fn qi_mcp_start_server(server_id: i64) -> i32 {
 /// 返回: 0 成功, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_stop_server(server_id: i64) -> i32 {
-    let mut 服务器池 = 获取服务器池().lock().unwrap();
+    let mut 服务器池 = get_server_pool().lock().unwrap();
     if let Some(服务器) = 服务器池.get_mut(&server_id) {
-        match 服务器.停止() {
+        match 服务器.stop() {
             Ok(_) => 0,
             Err(_) => -1,
         }
@@ -372,9 +373,9 @@ pub extern "C" fn qi_mcp_stop_server(server_id: i64) -> i32 {
 /// 返回: JSON字符串 (需要调用 qi_mcp_free_string 释放), NULL 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_get_server_info(server_id: i64) -> *mut c_char {
-    let 服务器池 = 获取服务器池().lock().unwrap();
+    let 服务器池 = get_server_pool().lock().unwrap();
     if let Some(服务器) = 服务器池.get(&server_id) {
-        let 信息 = 服务器.获取服务器信息();
+        let 信息 = 服务器.server_info();
         let json_str = 信息.to_string();
         crate::stdlib::qi_str::rc_cstr_from_string(json_str)
     } else {
@@ -390,9 +391,9 @@ pub extern "C" fn qi_mcp_get_server_info(server_id: i64) -> *mut c_char {
 /// 返回: JSON字符串 (需要调用 qi_mcp_free_string 释放), NULL 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_list_tools(server_id: i64) -> *mut c_char {
-    let 服务器池 = 获取服务器池().lock().unwrap();
+    let 服务器池 = get_server_pool().lock().unwrap();
     if let Some(服务器) = 服务器池.get(&server_id) {
-        let 工具列表 = 服务器.获取工具列表();
+        let 工具列表 = 服务器.list_tools();
         let json_str = json!(工具列表).to_string();
         crate::stdlib::qi_str::rc_cstr_from_string(json_str)
     } else {
@@ -408,9 +409,9 @@ pub extern "C" fn qi_mcp_list_tools(server_id: i64) -> *mut c_char {
 /// 返回: JSON字符串 (需要调用 qi_mcp_free_string 释放), NULL 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_list_resources(server_id: i64) -> *mut c_char {
-    let 服务器池 = 获取服务器池().lock().unwrap();
+    let 服务器池 = get_server_pool().lock().unwrap();
     if let Some(服务器) = 服务器池.get(&server_id) {
-        let 资源列表 = 服务器.获取资源列表();
+        let 资源列表 = 服务器.list_resources();
         let json_str = json!(资源列表).to_string();
         crate::stdlib::qi_str::rc_cstr_from_string(json_str)
     } else {
@@ -426,9 +427,9 @@ pub extern "C" fn qi_mcp_list_resources(server_id: i64) -> *mut c_char {
 /// 返回: JSON字符串 (需要调用 qi_mcp_free_string 释放), NULL 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_list_prompts(server_id: i64) -> *mut c_char {
-    let 服务器池 = 获取服务器池().lock().unwrap();
+    let 服务器池 = get_server_pool().lock().unwrap();
     if let Some(服务器) = 服务器池.get(&server_id) {
-        let 提示列表 = 服务器.获取提示列表();
+        let 提示列表 = 服务器.list_prompts();
         let json_str = json!(提示列表).to_string();
         crate::stdlib::qi_str::rc_cstr_from_string(json_str)
     } else {
@@ -464,9 +465,9 @@ pub extern "C" fn qi_mcp_call_tool(
             Err(_) => return std::ptr::null_mut(),
         };
 
-        let 服务器池 = 获取服务器池().lock().unwrap();
+        let 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.执行工具(&工具名, &参数) {
+            match 服务器.call_tool(&工具名, &参数) {
                 Ok(结果) => {
                     let 结果字符串 = 结果.to_string();
                     crate::stdlib::qi_str::rc_cstr_from_string(结果字符串)
@@ -507,10 +508,10 @@ pub extern "C" fn qi_mcp_get_prompt(
             Err(_) => return std::ptr::null_mut(),
         };
 
-        let 服务器池 = 获取服务器池().lock().unwrap();
+        let 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.获取提示(&提示名) {
-                Ok(提示) => match 提示.填充(&参数) {
+            match 服务器.get_prompt(&提示名) {
+                Ok(提示) => match 提示.render(&参数) {
                     Ok(结果文本) => crate::stdlib::qi_str::rc_cstr_from_string(结果文本),
                     Err(_) => std::ptr::null_mut(),
                 },
@@ -530,9 +531,9 @@ pub extern "C" fn qi_mcp_get_prompt(
 /// 返回: 1 运行中, 0 未运行, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_is_running(server_id: i64) -> i32 {
-    let 服务器池 = 获取服务器池().lock().unwrap();
+    let 服务器池 = get_server_pool().lock().unwrap();
     if let Some(服务器) = 服务器池.get(&server_id) {
-        if 服务器.是否运行中() {
+        if 服务器.is_running() {
             1
         } else {
             0
@@ -550,7 +551,7 @@ pub extern "C" fn qi_mcp_is_running(server_id: i64) -> i32 {
 /// 返回: 0 成功, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_destroy_server(server_id: i64) -> i32 {
-    let mut 服务器池 = 获取服务器池().lock().unwrap();
+    let mut 服务器池 = get_server_pool().lock().unwrap();
     if 服务器池.remove(&server_id).is_some() {
         0
     } else {
@@ -580,9 +581,9 @@ pub extern "C" fn qi_mcp_set_resource_text_content(
         let uri = CStr::from_ptr(resource_uri).to_string_lossy().to_string();
         let 内容 = CStr::from_ptr(content).to_string_lossy().to_string();
 
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.设置资源文本内容(&uri, 内容) {
+            match 服务器.set_resource_text(&uri, 内容) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -620,9 +621,9 @@ pub extern "C" fn qi_mcp_set_resource_json_content(
             Err(_) => return -1,
         };
 
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.设置资源JSON内容(&uri, json_value) {
+            match 服务器.set_resource_json(&uri, json_value) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -652,9 +653,9 @@ pub extern "C" fn qi_mcp_read_resource_text(
     unsafe {
         let uri = CStr::from_ptr(resource_uri).to_string_lossy().to_string();
 
-        let 服务器池 = 获取服务器池().lock().unwrap();
+        let 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.读取资源文本(&uri) {
+            match 服务器.read_resource_text(&uri) {
                 Ok(text) => crate::stdlib::qi_str::rc_cstr_from_str(text),
                 Err(_) => std::ptr::null_mut(),
             }
@@ -684,9 +685,9 @@ pub extern "C" fn qi_mcp_read_resource_json(
     unsafe {
         let uri = CStr::from_ptr(resource_uri).to_string_lossy().to_string();
 
-        let 服务器池 = 获取服务器池().lock().unwrap();
+        let 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.读取资源JSON(&uri) {
+            match 服务器.read_resource_json(&uri) {
                 Ok(json) => {
                     let json_str = json.to_string();
                     crate::stdlib::qi_str::rc_cstr_from_string(json_str)
@@ -721,9 +722,9 @@ pub extern "C" fn qi_mcp_set_tool_callback(
         let 工具名 = CStr::from_ptr(tool_name).to_string_lossy().to_string();
         let 回调ID = CStr::from_ptr(callback_id).to_string_lossy().to_string();
 
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.设置工具回调ID(&工具名, 回调ID) {
+            match 服务器.set_tool_callback_id(&工具名, 回调ID) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -756,9 +757,9 @@ pub extern "C" fn qi_mcp_set_tool_callback_ptr(
         let 工具名 = CStr::from_ptr(tool_name).to_string_lossy().to_string();
         let ptr_val = closure_obj as usize;
 
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.设置工具回调指针(&工具名, ptr_val) {
+            match 服务器.set_tool_callback_ptr(&工具名, ptr_val) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -798,9 +799,9 @@ pub extern "C" fn qi_mcp_set_tool_schema(
             Err(_) => return -1,
         };
 
-        let mut 服务器池 = 获取服务器池().lock().unwrap();
+        let mut 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.设置工具原始schema(&工具名, schema) {
+            match 服务器.set_tool_raw_schema(&工具名, schema) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -824,7 +825,7 @@ pub extern "C" fn qi_mcp_set_tool_schema(
 pub extern "C" fn qi_mcp_serve_stdio(server_id: i64) -> i32 {
     // 验证服务器存在
     {
-        let 服务器池 = 获取服务器池().lock().unwrap();
+        let 服务器池 = get_server_pool().lock().unwrap();
         if !服务器池.contains_key(&server_id) {
             eprintln!("[qi-mcp] 服务器 {} 不存在", server_id);
             return -1;
@@ -839,7 +840,7 @@ pub extern "C" fn qi_mcp_serve_stdio(server_id: i64) -> i32 {
     // 实现：在 serve 循环本体里，所有写操作都通过 STDIO_WRITER 锁完成，
     // 这样工具回调（也在此线程）同样拿锁写通知，不会穿插。
     {
-        let mut w = 获取stdio写锁().lock().unwrap();
+        let mut w = get_stdio_write_lock().lock().unwrap();
         // 使用一个 channel 方式：写入 BufWriter 包装 stdout
         // 因为 StdoutLock 有生命期限制，使用 std::io::stdout()（没有锁，每次flush前拿临时锁）
         *w = Some(Box::new(std::io::stdout()));
@@ -877,7 +878,7 @@ pub extern "C" fn qi_mcp_serve_stdio(server_id: i64) -> i32 {
                 });
                 let err_str = err_resp.to_string();
                 {
-                    let mut w = 获取stdio写锁().lock().unwrap();
+                    let mut w = get_stdio_write_lock().lock().unwrap();
                     if let Some(writer) = w.as_mut() {
                         let _ = writeln!(writer, "{}", err_str);
                         let _ = writer.flush();
@@ -915,7 +916,7 @@ pub extern "C" fn qi_mcp_serve_stdio(server_id: i64) -> i32 {
 
         if let Some(resp) = response {
             let resp_str = resp.to_string();
-            let mut w = 获取stdio写锁().lock().unwrap();
+            let mut w = get_stdio_write_lock().lock().unwrap();
             if let Some(writer) = w.as_mut() {
                 if let Err(e) = writeln!(writer, "{}", resp_str) {
                     eprintln!("[qi-mcp] stdout 写入错误: {}", e);
@@ -932,7 +933,7 @@ pub extern "C" fn qi_mcp_serve_stdio(server_id: i64) -> i32 {
 
     // 清理写锁
     {
-        let mut w = 获取stdio写锁().lock().unwrap();
+        let mut w = get_stdio_write_lock().lock().unwrap();
         *w = None;
     }
 
@@ -948,7 +949,7 @@ pub extern "C" fn qi_mcp_serve_stdio(server_id: i64) -> i32 {
 static HTTP_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// 生成唯一会话 ID（不依赖 uuid crate）
-fn 生成会话id() -> String {
+fn gen_session_id() -> String {
     let n = HTTP_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1146,7 +1147,7 @@ fn handle_http_connection(
         let header_text_get = extract_headers_text(&buf[..total]);
         let session_id_get = extract_header(&header_text_get, "mcp-session-id")
             .map(|s| s.to_string())
-            .unwrap_or_else(|| 生成会话id());
+            .unwrap_or_else(|| gen_session_id());
 
         eprintln!(
             "[qi-mcp-http] GET /mcp SSE 推送通道已开启, session={}",
@@ -1176,7 +1177,7 @@ fn handle_http_connection(
         // 创建推送通道并注册
         let (tx, rx) = mpsc::channel::<String>();
         {
-            let mut reg = 获取sse通道注册表().lock().unwrap();
+            let mut reg = get_sse_channel_registry().lock().unwrap();
             reg.insert(session_id_get.clone(), tx);
         }
 
@@ -1210,7 +1211,7 @@ fn handle_http_connection(
 
         // 清理注册表
         {
-            let mut reg = 获取sse通道注册表().lock().unwrap();
+            let mut reg = get_sse_channel_registry().lock().unwrap();
             reg.remove(&session_id_get);
         }
         return;
@@ -1225,7 +1226,7 @@ fn handle_http_connection(
     let header_text = extract_headers_text(&buf[..total]);
     let incoming_session = extract_header(&header_text, "mcp-session-id").map(|s| s.to_string());
 
-    let session_id = incoming_session.unwrap_or_else(|| 生成会话id());
+    let session_id = incoming_session.unwrap_or_else(|| gen_session_id());
 
     // Register session (idempotent)
     {
@@ -1301,7 +1302,7 @@ fn handle_http_connection(
 pub extern "C" fn qi_mcp_serve_http(server_id: i64, host: *const c_char, port: i64) -> i32 {
     // 验证服务器存在
     {
-        let 服务器池 = 获取服务器池().lock().unwrap();
+        let 服务器池 = get_server_pool().lock().unwrap();
         if !服务器池.contains_key(&server_id) {
             eprintln!("[qi-mcp-http] 服务器 {} 不存在", server_id);
             return -1;
@@ -1363,12 +1364,12 @@ fn handle_request(
 
     match method {
         "initialize" => {
-            let 服务器池 = 获取服务器池().lock().unwrap();
+            let 服务器池 = get_server_pool().lock().unwrap();
             let 服务器 = 服务器池.get(&server_id)?;
 
-            let has_tools = !服务器.获取工具列表().is_empty();
-            let has_resources = !服务器.获取资源列表().is_empty();
-            let has_prompts = !服务器.获取提示列表().is_empty();
+            let has_tools = !服务器.list_tools().is_empty();
+            let has_resources = !服务器.list_resources().is_empty();
+            let has_prompts = !服务器.list_prompts().is_empty();
 
             let mut caps = serde_json::Map::new();
             if has_tools {
@@ -1386,7 +1387,7 @@ fn handle_request(
             // P2: advertise logging capability
             caps.insert("logging".to_string(), json!({}));
 
-            let info = 服务器.获取服务器信息();
+            let info = 服务器.server_info();
             let name = info["name"].as_str().unwrap_or("Qi MCP Server");
             let version = info["version"].as_str().unwrap_or("0.1.0");
 
@@ -1411,12 +1412,12 @@ fn handle_request(
         })),
 
         "tools/list" => {
-            let 服务器池 = 获取服务器池().lock().unwrap();
+            let 服务器池 = get_server_pool().lock().unwrap();
             let 服务器 = match 服务器池.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
-            let tools = 服务器.获取工具列表();
+            let tools = 服务器.list_tools();
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
@@ -1448,12 +1449,12 @@ fn handle_request(
         }
 
         "resources/list" => {
-            let 服务器池 = 获取服务器池().lock().unwrap();
+            let 服务器池 = get_server_pool().lock().unwrap();
             let 服务器 = match 服务器池.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
-            let resources = 服务器.获取资源列表();
+            let resources = 服务器.list_resources();
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
@@ -1467,26 +1468,26 @@ fn handle_request(
                 None => return Some(error_response(id_val, -32602, "Missing uri")),
             };
 
-            let 服务器池 = 获取服务器池().lock().unwrap();
+            let 服务器池 = get_server_pool().lock().unwrap();
             let 服务器 = match 服务器池.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
 
-            match 服务器.获取资源(&uri) {
+            match 服务器.get_resource(&uri) {
                 Ok(res) => {
                     let content = match &res.内容 {
-                        Some(super::mcp::资源内容::文本(t)) => json!({
+                        Some(super::mcp::ResourceContent::文本(t)) => json!({
                             "uri": res.uri,
                             "text": t,
                             "mimeType": res.mime类型.as_deref().unwrap_or("text/plain")
                         }),
-                        Some(super::mcp::资源内容::JSON(j)) => json!({
+                        Some(super::mcp::ResourceContent::JSON(j)) => json!({
                             "uri": res.uri,
                             "text": j.to_string(),
                             "mimeType": "application/json"
                         }),
-                        Some(super::mcp::资源内容::二进制(b)) => {
+                        Some(super::mcp::ResourceContent::二进制(b)) => {
                             use base64::Engine;
                             json!({
                                 "uri": res.uri,
@@ -1507,12 +1508,12 @@ fn handle_request(
         }
 
         "prompts/list" => {
-            let 服务器池 = 获取服务器池().lock().unwrap();
+            let 服务器池 = get_server_pool().lock().unwrap();
             let 服务器 = match 服务器池.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
-            let prompts = 服务器.获取提示列表();
+            let prompts = 服务器.list_prompts();
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
@@ -1535,14 +1536,14 @@ fn handle_request(
                 }
             }
 
-            let 服务器池 = 获取服务器池().lock().unwrap();
+            let 服务器池 = get_server_pool().lock().unwrap();
             let 服务器 = match 服务器池.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
 
-            match 服务器.获取提示(&name) {
-                Ok(提示) => match 提示.填充(&args_map) {
+            match 服务器.get_prompt(&name) {
+                Ok(提示) => match 提示.render(&args_map) {
                     Ok(filled) => Some(json!({
                         "jsonrpc": "2.0",
                         "id": id_val,
@@ -1567,7 +1568,7 @@ fn handle_request(
                 .unwrap_or("info")
                 .to_string();
             {
-                let mut pool = 获取服务器池().lock().unwrap();
+                let mut pool = get_server_pool().lock().unwrap();
                 if let Some(srv) = pool.get_mut(&server_id) {
                     srv.日志级别 = level.clone();
                 }
@@ -1610,9 +1611,9 @@ fn error_response(id: &JsonValue, code: i64, message: &str) -> JsonValue {
 fn invoke_tool(server_id: i64, tool_name: &str, arguments: &JsonValue) -> Result<String, String> {
     // 获取工具的回调指针 (Qi 闭包对象地址)
     let closure_ptr = {
-        let 服务器池 = 获取服务器池().lock().unwrap();
+        let 服务器池 = get_server_pool().lock().unwrap();
         if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.获取工具(tool_name) {
+            match 服务器.get_tool(tool_name) {
                 Ok(工具) => 工具.回调指针,
                 Err(_) => return Err(format!("Tool not found: {}", tool_name)),
             }
@@ -1672,9 +1673,9 @@ fn invoke_tool(server_id: i64, tool_name: &str, arguments: &JsonValue) -> Result
         HashMap::new()
     };
 
-    let 服务器池 = 获取服务器池().lock().unwrap();
+    let 服务器池 = get_server_pool().lock().unwrap();
     if let Some(服务器) = 服务器池.get(&server_id) {
-        match 服务器.执行工具(tool_name, &params_map) {
+        match 服务器.call_tool(tool_name, &params_map) {
             Ok(result) => Ok(result.to_string()),
             Err(e) => Err(e.to_string()),
         }
@@ -1709,7 +1710,7 @@ pub extern "C" fn qi_mcp_free_string(s: *mut c_char) {
 #[no_mangle]
 pub extern "C" fn qi_mcp_notify_tools_changed(server_id: i64) -> i32 {
     {
-        let pool = 获取服务器池().lock().unwrap();
+        let pool = get_server_pool().lock().unwrap();
         if !pool.contains_key(&server_id) {
             return -1;
         }
@@ -1718,7 +1719,7 @@ pub extern "C" fn qi_mcp_notify_tools_changed(server_id: i64) -> i32 {
         "jsonrpc": "2.0",
         "method": "notifications/tools/list_changed"
     });
-    广播通知(&notif);
+    broadcast_notification(&notif);
     0
 }
 
@@ -1731,7 +1732,7 @@ pub extern "C" fn qi_mcp_notify_tools_changed(server_id: i64) -> i32 {
 #[no_mangle]
 pub extern "C" fn qi_mcp_notify_resources_changed(server_id: i64) -> i32 {
     {
-        let pool = 获取服务器池().lock().unwrap();
+        let pool = get_server_pool().lock().unwrap();
         if !pool.contains_key(&server_id) {
             return -1;
         }
@@ -1740,7 +1741,7 @@ pub extern "C" fn qi_mcp_notify_resources_changed(server_id: i64) -> i32 {
         "jsonrpc": "2.0",
         "method": "notifications/resources/list_changed"
     });
-    广播通知(&notif);
+    broadcast_notification(&notif);
     0
 }
 
@@ -1753,7 +1754,7 @@ pub extern "C" fn qi_mcp_notify_resources_changed(server_id: i64) -> i32 {
 #[no_mangle]
 pub extern "C" fn qi_mcp_notify_prompts_changed(server_id: i64) -> i32 {
     {
-        let pool = 获取服务器池().lock().unwrap();
+        let pool = get_server_pool().lock().unwrap();
         if !pool.contains_key(&server_id) {
             return -1;
         }
@@ -1762,7 +1763,7 @@ pub extern "C" fn qi_mcp_notify_prompts_changed(server_id: i64) -> i32 {
         "jsonrpc": "2.0",
         "method": "notifications/prompts/list_changed"
     });
-    广播通知(&notif);
+    broadcast_notification(&notif);
     0
 }
 
@@ -1784,7 +1785,7 @@ pub extern "C" fn qi_mcp_log_message(
         return -2;
     }
     {
-        let pool = 获取服务器池().lock().unwrap();
+        let pool = get_server_pool().lock().unwrap();
         if !pool.contains_key(&server_id) {
             return -1;
         }
@@ -1800,7 +1801,7 @@ pub extern "C" fn qi_mcp_log_message(
             "data": msg_str
         }
     });
-    广播通知(&notif);
+    broadcast_notification(&notif);
     0
 }
 
@@ -1824,7 +1825,7 @@ pub extern "C" fn qi_mcp_notify_progress(
         return -2;
     }
     {
-        let pool = 获取服务器池().lock().unwrap();
+        let pool = get_server_pool().lock().unwrap();
         if !pool.contains_key(&server_id) {
             return -1;
         }
@@ -1843,7 +1844,7 @@ pub extern "C" fn qi_mcp_notify_progress(
         "method": "notifications/progress",
         "params": params
     });
-    广播通知(&notif);
+    broadcast_notification(&notif);
     0
 }
 
@@ -1853,7 +1854,7 @@ mod tests {
     use std::ffi::CString;
 
     #[test]
-    fn 测试创建服务器() {
+    fn test_create_server() {
         let 名称 = CString::new("测试服务器").unwrap();
         let 版本 = CString::new("1.0.0").unwrap();
         let 描述 = CString::new("测试描述").unwrap();
@@ -1867,7 +1868,7 @@ mod tests {
     }
 
     #[test]
-    fn 测试注册工具() {
+    fn test_register_tool() {
         let 名称 = CString::new("测试服务器").unwrap();
         let 版本 = CString::new("1.0.0").unwrap();
         let 描述 = CString::new("").unwrap();
@@ -1886,7 +1887,7 @@ mod tests {
     }
 
     #[test]
-    fn 测试启动停止服务器() {
+    fn test_start_stop_server() {
         let 名称 = CString::new("测试服务器").unwrap();
         let 版本 = CString::new("1.0.0").unwrap();
         let 描述 = CString::new("").unwrap();

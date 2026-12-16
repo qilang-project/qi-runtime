@@ -72,16 +72,17 @@ pub mod web_ffi;
 
 // Re-export main components
 pub use conversion::{ConversionModule, TypeConversion};
-pub use crypto::{加密操作, 加密模块, 编码格式};
+pub use crypto::{CryptoModule, CryptoOp, EncodingFormat};
 pub use debug::{DebugInfo, DebugModule};
-pub use llm::{大模型模块, 嵌入器, 提示模板, 知识库};
+pub use llm::{Embedder, KnowledgeBase, LlmModule, PromptTemplate};
 pub use math::{MathModule, MathOperation};
 pub use mcp::{
-    MCP工具, MCP提示, MCP服务器, MCP服务器模块, MCP资源, 工具参数, 工具回调函数, 资源内容, 资源类型,
+    McpPrompt, McpResource, McpServer, McpServerModule, McpTool, ResourceContent, ResourceKind,
+    ToolCallbackFn, ToolParam,
 };
 pub use string::{StringModule, StringOperation};
 pub use system::{SystemInfo, SystemModule};
-pub use vector::{向量, 向量模块};
+pub use vector::{Vector, VectorModule};
 // StandardLibrary is defined below, no need to re-export
 
 /// Standard library result type
@@ -336,13 +337,13 @@ pub struct StandardLibrary {
     /// Debug module
     pub debug_module: DebugModule,
     /// 加密模块
-    pub 加密模块: 加密模块,
+    pub CryptoModule: CryptoModule,
     /// 向量模块
-    pub 向量模块: 向量模块,
+    pub VectorModule: VectorModule,
     /// 大模型模块
-    pub 大模型: 大模型模块,
+    pub 大模型: LlmModule,
     /// MCP服务器模块
-    pub MCP服务器: MCP服务器模块,
+    pub McpServer: McpServerModule,
     /// Function registry
     pub registry: StdlibRegistry,
 }
@@ -356,10 +357,10 @@ impl StandardLibrary {
             system_module: SystemModule::new(),
             conversion_module: ConversionModule::new(),
             debug_module: DebugModule::new(),
-            加密模块: 加密模块::创建(),
-            向量模块: 向量模块::创建(),
-            大模型: 大模型模块::创建(),
-            MCP服务器: MCP服务器模块::创建(),
+            CryptoModule: CryptoModule::new(),
+            VectorModule: VectorModule::new(),
+            大模型: LlmModule::new(),
+            McpServer: McpServerModule::new(),
             registry: StdlibRegistry::new(),
         })
     }

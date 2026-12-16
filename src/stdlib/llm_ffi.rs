@@ -15,35 +15,35 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // LLM 会话池
-static LLM会话池: OnceLock<Mutex<HashMap<i64, LLM会话>>> = OnceLock::new();
-static 会话计数器: OnceLock<Mutex<i64>> = OnceLock::new();
-static LLM流池: OnceLock<Mutex<HashMap<i64, LLM流>>> = OnceLock::new();
-static 流计数器: OnceLock<Mutex<i64>> = OnceLock::new();
-static 可靠流池: OnceLock<Mutex<HashMap<i64, Arc<可靠流>>>> = OnceLock::new();
-static 已分配可靠流句柄: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+static LLM_SESSION_POOL: OnceLock<Mutex<HashMap<i64, LlmSession>>> = OnceLock::new();
+static SESSION_COUNTER: OnceLock<Mutex<i64>> = OnceLock::new();
+static LLM_STREAM_POOL: OnceLock<Mutex<HashMap<i64, LlmStream>>> = OnceLock::new();
+static STREAM_COUNTER: OnceLock<Mutex<i64>> = OnceLock::new();
+static RELIABLE_STREAM_POOL: OnceLock<Mutex<HashMap<i64, Arc<ReliableStream>>>> = OnceLock::new();
+static ALLOCATED_RELIABLE_HANDLES: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
 
-fn 获取会话池() -> &'static Mutex<HashMap<i64, LLM会话>> {
-    LLM会话池.get_or_init(|| Mutex::new(HashMap::new()))
+fn get_session_pool() -> &'static Mutex<HashMap<i64, LlmSession>> {
+    LLM_SESSION_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn 获取会话计数器() -> &'static Mutex<i64> {
-    会话计数器.get_or_init(|| Mutex::new(0))
+fn get_session_counter() -> &'static Mutex<i64> {
+    SESSION_COUNTER.get_or_init(|| Mutex::new(0))
 }
 
-fn 获取流池() -> &'static Mutex<HashMap<i64, LLM流>> {
-    LLM流池.get_or_init(|| Mutex::new(HashMap::new()))
+fn get_stream_pool() -> &'static Mutex<HashMap<i64, LlmStream>> {
+    LLM_STREAM_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn 获取流计数器() -> &'static Mutex<i64> {
-    流计数器.get_or_init(|| Mutex::new(0))
+fn get_stream_counter() -> &'static Mutex<i64> {
+    STREAM_COUNTER.get_or_init(|| Mutex::new(0))
 }
 
-fn 获取可靠流池() -> &'static Mutex<HashMap<i64, Arc<可靠流>>> {
-    可靠流池.get_or_init(|| Mutex::new(HashMap::new()))
+fn get_reliable_stream_pool() -> &'static Mutex<HashMap<i64, Arc<ReliableStream>>> {
+    RELIABLE_STREAM_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn 分配可靠流句柄() -> i64 {
-    let mut 已分配 = 已分配可靠流句柄
+fn alloc_reliable_stream_handle() -> i64 {
+    let mut 已分配 = ALLOCATED_RELIABLE_HANDLES
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
         .unwrap();
@@ -58,7 +58,7 @@ fn 分配可靠流句柄() -> i64 {
 
 /// LLM 会话结构
 #[derive(Debug, Clone)]
-struct LLM会话 {
+struct LlmSession {
     /// API 端点
     端点: String,
     /// API 密钥
@@ -95,8 +95,8 @@ struct LLM会话 {
     提供商: String,
 }
 
-impl LLM会话 {
-    fn 创建(端点: String, 模型: String, 密钥: Option<String>) -> Self {
+impl LlmSession {
+    fn new(端点: String, 模型: String, 密钥: Option<String>) -> Self {
         Self {
             // 存原始端点（去尾斜杠），实际请求 URL 由 请求端点() 按提供商推导。
             端点: 端点.trim_end_matches('/').to_string(),
@@ -121,7 +121,7 @@ impl LLM会话 {
     /// - openai：base + /chat/completions（已带则原样，兼容旧行为）
     /// - anthropic：base + /v1/messages（base 已到 /v1 则补 /messages）
     /// - gemini：base + /models/<model>:generateContent（已含 :generateContent 则原样）
-    fn 请求端点(&self) -> String {
+    fn request_endpoint(&self) -> String {
         let 基 = self.端点.trim_end_matches('/');
         match self.提供商.as_str() {
             "anthropic" => {
@@ -153,7 +153,7 @@ impl LLM会话 {
     }
 
     /// 预算闸：超限返回 Err（不打 API）。每次非流式调用前查。
-    fn 预算检查(&self) -> Result<(), String> {
+    fn check_budget(&self) -> Result<(), String> {
         if self.预算上限 > 0 && self.累计用量 >= self.预算上限 {
             return Err(format!(
                 "预算超限: 已用 {} / 上限 {} tokens",
@@ -164,7 +164,7 @@ impl LLM会话 {
     }
 
     /// 从响应体提取 (cache_read, cache_write) token 数；缺失为 (0, 0)。
-    fn 提取缓存用量(&self, 响应体: &Value) -> (i64, i64) {
+    fn extract_cache_usage(&self, 响应体: &Value) -> (i64, i64) {
         match self.提供商.as_str() {
             "anthropic" => {
                 let u = 响应体.get("usage");
@@ -206,10 +206,10 @@ impl LLM会话 {
         }
     }
 
-    fn 记账响应(&mut self, 响应体: &Value) {
-        self.最近用量 = self.提取用量(响应体);
-        self.预算记账();
-        let (r, w) = self.提取缓存用量(响应体);
+    fn record_response_usage(&mut self, 响应体: &Value) {
+        self.最近用量 = self.extract_usage(响应体);
+        self.record_budget_usage();
+        let (r, w) = self.extract_cache_usage(响应体);
         if r > 0 || w > 0 {
             self.last_cache = (r, w);
             self.cache_read_total += r;
@@ -218,7 +218,7 @@ impl LLM会话 {
     }
 
     /// 是否开启提示缓存断点（配置键 prompt_cache = "1" / "true" / "ephemeral" / "auto"）。
-    fn 提示缓存开(&self) -> bool {
+    fn prompt_cache_enabled(&self) -> bool {
         matches!(
             self.配置
                 .get("prompt_cache")
@@ -229,7 +229,7 @@ impl LLM会话 {
     }
 
     /// 预算记账：最近用量.total 累进 累计用量。
-    fn 预算记账(&mut self) {
+    fn record_budget_usage(&mut self) {
         self.累计用量 += self.最近用量.2;
     }
 
@@ -237,7 +237,7 @@ impl LLM会话 {
     /// openai: usage.prompt_tokens/completion_tokens/total_tokens
     /// anthropic: usage.input_tokens/output_tokens（total = 两者之和）
     /// gemini: usageMetadata.promptTokenCount/candidatesTokenCount/totalTokenCount
-    fn 提取用量(&self, 响应体: &Value) -> (i64, i64, i64) {
+    fn extract_usage(&self, 响应体: &Value) -> (i64, i64, i64) {
         match self.提供商.as_str() {
             "anthropic" => {
                 let u = 响应体.get("usage");
@@ -282,7 +282,7 @@ impl LLM会话 {
     /// 结构化输出：按配置注入 response_format。
     /// 配置值 "json"/"json_object" → JSON 模式；以 `{` 开头 → 当作完整 response_format 对象
     /// （如 {"type":"json_schema","json_schema":{...}}，供支持 strict schema 的 provider）。
-    fn 注入响应格式(&self, 请求体: &mut Value) {
+    fn inject_response_format(&self, 请求体: &mut Value) {
         if let Some(rf) = self.配置.get("response_format") {
             let rf = rf.trim();
             if rf.is_empty() {
@@ -301,7 +301,7 @@ impl LLM会话 {
     /// 把配置里的 system 提示作为首条 system 消息插到 messages 最前面。
     /// 之前 set_config("system", ...) 只存进配置 map 却从不发出去 —— 系统提示
     /// 形同虚设。这里在构建请求体时统一注入（历史已含 system 时不重复）。
-    fn 注入系统消息(&self, 消息列表: &mut Vec<Value>) {
+    fn inject_system_msg(&self, 消息列表: &mut Vec<Value>) {
         if let Some(系统) = self.配置.get("system") {
             if !系统.is_empty() {
                 let 已有系统 = 消息列表
@@ -319,7 +319,7 @@ impl LLM会话 {
     /// 组装 OpenAI 规范格式消息列表（内部统一表示）：历史 + 可选新 user 消息 + 系统消息。
     /// 用户内容 可为字符串或多模态 content 数组（OpenAI 形状），其他提供商在各自
     /// 构建函数里再翻译。
-    fn 组装消息(&self, 用户内容: Option<Value>) -> Vec<Value> {
+    fn assemble_messages(&self, 用户内容: Option<Value>) -> Vec<Value> {
         let mut 消息列表 = self.历史.clone();
         if let Some(内容) = 用户内容 {
             消息列表.push(json!({
@@ -327,32 +327,32 @@ impl LLM会话 {
                 "content": 内容
             }));
         }
-        self.注入系统消息(&mut 消息列表);
+        self.inject_system_msg(&mut 消息列表);
         消息列表
     }
 
-    fn 构建请求体(&self, 提示: &str, 流式: bool, 使用工具: bool) -> Value {
-        self.构建请求体带内容(Some(json!(提示)), 流式, 使用工具)
+    fn build_request_body(&self, 提示: &str, 流式: bool, 使用工具: bool) -> Value {
+        self.build_request_body_with_content(Some(json!(提示)), 流式, 使用工具)
     }
 
-    fn 构建继续请求体(&self, 使用工具: bool) -> Value {
-        self.构建请求体带内容(None, false, 使用工具)
+    fn build_continue_request_body(&self, 使用工具: bool) -> Value {
+        self.build_request_body_with_content(None, false, 使用工具)
     }
 
     /// 按提供商分支构造请求体。用户内容 为 None 表示 continue（历史已含最新消息）。
-    fn 构建请求体带内容(
+    fn build_request_body_with_content(
         &self,
         用户内容: Option<Value>,
         流式: bool,
         使用工具: bool,
     ) -> Value {
-        let 消息列表 = self.组装消息(用户内容);
+        let 消息列表 = self.assemble_messages(用户内容);
         let mut 请求体 = match self.提供商.as_str() {
-            "anthropic" => self.构建Anthropic请求体(消息列表, 流式, 使用工具),
-            "gemini" => self.构建Gemini请求体(消息列表, 使用工具),
-            _ => self.构建OpenAI请求体(消息列表, 流式, 使用工具),
+            "anthropic" => self.build_anthropic_request_body(消息列表, 流式, 使用工具),
+            "gemini" => self.build_gemini_request_body(消息列表, 使用工具),
+            _ => self.build_openai_request_body(消息列表, 流式, 使用工具),
         };
-        self.注入额外参数(&mut 请求体);
+        self.inject_extra_params(&mut 请求体);
         请求体
     }
 
@@ -368,7 +368,7 @@ impl LLM会话 {
     /// extra_body 里的 google_search 直接盖掉，就是「开了联网搜索之后
     /// 所有自定义工具静默消失」。这种 bug 不报错，只表现为 agent 忽然不调
     /// 工具了，极难往这儿想。追加则两者共存，实测 Gemini 接受混合列表。
-    fn 注入额外参数(&self, 请求体: &mut Value) {
+    fn inject_extra_params(&self, 请求体: &mut Value) {
         let Some(额外) = self.配置.get("extra_body") else {
             return;
         };
@@ -402,8 +402,11 @@ impl LLM会话 {
     }
 
     /// OpenAI chat completions 形状（现状路径，字段与插入顺序保持不变——磁带键稳定）。
-    fn 构建OpenAI请求体(
-        &self, mut 消息列表: Vec<Value>, 流式: bool, 使用工具: bool
+    fn build_openai_request_body(
+        &self,
+        mut 消息列表: Vec<Value>,
+        流式: bool,
+        使用工具: bool,
     ) -> Value {
         if let Some(dyn_sys) = self.dynamic_system() {
             let has_sys = 消息列表
@@ -439,18 +442,21 @@ impl LLM会话 {
             请求体["tools"] = Value::Array(self.工具列表.clone());
             请求体["tool_choice"] = json!("auto");
         }
-        self.注入响应格式(&mut 请求体);
+        self.inject_response_format(&mut 请求体);
 
         请求体
     }
 
     /// Anthropic Messages API 形状：顶层 model/max_tokens(必填)/messages/system(可选)/tools。
     /// system 不进 messages；user 多模态 image_url 块翻译为 image+source(url)。
-    fn 构建Anthropic请求体(
-        &self, 消息列表: Vec<Value>, 流式: bool, 使用工具: bool
+    fn build_anthropic_request_body(
+        &self,
+        消息列表: Vec<Value>,
+        流式: bool,
+        使用工具: bool,
     ) -> Value {
-        let (系统, mut 消息) = Self::转Anthropic消息(&消息列表);
-        let 开缓存 = self.提示缓存开();
+        let (系统, mut 消息) = Self::to_anthropic_messages(&消息列表);
+        let 开缓存 = self.prompt_cache_enabled();
         // 双断点提示缓存：
         //   断点 1：system 块 + 工具表末尾（静默前缀，跨多轮复用）
         //   断点 2：messages 末尾可标块（每轮仅增量 prefill 新增轮次）
@@ -524,7 +530,7 @@ impl LLM会话 {
             请求体["stream"] = json!(true);
         }
         if 使用工具 && !self.工具列表.is_empty() {
-            let mut 工具: Vec<Value> = self.工具列表.iter().map(Self::转Anthropic工具).collect();
+            let mut 工具: Vec<Value> = self.工具列表.iter().map(Self::to_anthropic_tools).collect();
             if 开缓存 {
                 if let Some(Value::Object(obj)) = 工具.last_mut() {
                     obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
@@ -538,7 +544,7 @@ impl LLM会话 {
     /// OpenAI 消息列表 → (顶层 system 文本, Anthropic messages)。
     /// system 消息抽到顶层；tool 结果 → user 的 tool_result 块；
     /// assistant tool_calls → tool_use 块。
-    fn 转Anthropic消息(消息列表: &[Value]) -> (Option<String>, Vec<Value>) {
+    fn to_anthropic_messages(消息列表: &[Value]) -> (Option<String>, Vec<Value>) {
         let mut 系统: Option<String> = None;
         let mut 消息 = Vec::new();
         for m in 消息列表 {
@@ -601,7 +607,7 @@ impl LLM会话 {
                     let 内容 = m.get("content").cloned().unwrap_or(json!(""));
                     消息.push(json!({
                         "role": "user",
-                        "content": Self::转Anthropic用户内容(内容)
+                        "content": Self::to_anthropic_user_content(内容)
                     }));
                 }
             }
@@ -611,7 +617,7 @@ impl LLM会话 {
 
     /// user content 翻译：字符串原样；OpenAI 多模态数组 → Anthropic 块
     /// （text 原样，image_url → {"type":"image","source":{"type":"url","url":..}}）。
-    fn 转Anthropic用户内容(内容: Value) -> Value {
+    fn to_anthropic_user_content(内容: Value) -> Value {
         match 内容 {
             Value::Array(块列表) => Value::Array(
                 块列表
@@ -639,7 +645,7 @@ impl LLM会话 {
     }
 
     /// OpenAI 工具定义 → Anthropic：{name, description, input_schema}。
-    fn 转Anthropic工具(工具: &Value) -> Value {
+    fn to_anthropic_tools(工具: &Value) -> Value {
         let f = 工具.get("function").unwrap_or(工具);
         json!({
             "name": f.get("name").cloned().unwrap_or(json!("")),
@@ -651,8 +657,8 @@ impl LLM会话 {
 
     /// Gemini generateContent 形状：顶层 contents/systemInstruction/generationConfig；
     /// 模型名在 URL 不在体内；assistant → "model"。
-    fn 构建Gemini请求体(&self, 消息列表: Vec<Value>, 使用工具: bool) -> Value {
-        let (系统, 内容) = Self::转Gemini内容(&消息列表);
+    fn build_gemini_request_body(&self, 消息列表: Vec<Value>, 使用工具: bool) -> Value {
+        let (系统, 内容) = Self::to_gemini_contents(&消息列表);
         let mut 请求体 = json!({
             "contents": 内容,
             "generationConfig": {
@@ -697,7 +703,7 @@ impl LLM会话 {
 
     /// OpenAI 消息列表 → (systemInstruction 文本, Gemini contents)。
     /// user→"user"、assistant→"model"；tool 结果 → functionResponse 部件。
-    fn 转Gemini内容(消息列表: &[Value]) -> (Option<String>, Vec<Value>) {
+    fn to_gemini_contents(消息列表: &[Value]) -> (Option<String>, Vec<Value>) {
         let mut 系统: Option<String> = None;
         let mut 内容列表 = Vec::new();
         for m in 消息列表 {
@@ -729,7 +735,7 @@ impl LLM会话 {
                 }
                 "assistant" => {
                     let mut 部件 =
-                        Self::转Gemini部件(m.get("content").cloned().unwrap_or(Value::Null));
+                        Self::to_gemini_parts(m.get("content").cloned().unwrap_or(Value::Null));
                     if let Some(调用列表) = m.get("tool_calls").and_then(|v| v.as_array()) {
                         for c in 调用列表 {
                             let 函数 = c.get("function");
@@ -750,7 +756,7 @@ impl LLM会话 {
                 _ => {
                     内容列表.push(json!({
                         "role": "user",
-                        "parts": Self::转Gemini部件(
+                        "parts": Self::to_gemini_parts(
                             m.get("content").cloned().unwrap_or(json!(""))
                         )
                     }));
@@ -762,7 +768,7 @@ impl LLM会话 {
 
     /// content → Gemini parts：字符串 → [{text}]；OpenAI 多模态数组 →
     /// text → {text}，image_url → {file_data:{file_uri}}。
-    fn 转Gemini部件(内容: Value) -> Vec<Value> {
+    fn to_gemini_parts(内容: Value) -> Vec<Value> {
         match 内容 {
             Value::String(s) => {
                 if s.is_empty() {
@@ -800,7 +806,7 @@ impl LLM会话 {
     /// openai: Authorization: Bearer <key>
     /// anthropic: x-api-key: <key> + anthropic-version: 2023-06-01
     /// gemini: x-goog-api-key: <key>
-    fn 发送请求体(&self, 请求体: Value) -> Result<reqwest::blocking::Response, String> {
+    fn send_request_body(&self, 请求体: Value) -> Result<reqwest::blocking::Response, String> {
         let mut timeout = std::time::Duration::from_secs(
             self.配置
                 .get("timeout_secs")
@@ -825,12 +831,12 @@ impl LLM会话 {
         // reqwest blocking Client::new() 默认 30s 总超时 —— reasoning 模型答长问题
         // 轻松超过（症状：error sending request）。默认放宽到 180s，可用
         // 设置配置(会话, "timeout_secs", "N") 调整。
-        let 客户端 = crate::io::tls_client::http客户端()
+        let 客户端 = crate::io::tls_client::build_http_client()
             .timeout(timeout)
             .build()
             .map_err(|e| format!("HTTP客户端构建失败: {}", e))?;
         let mut 请求构建器 = 客户端
-            .post(self.请求端点())
+            .post(self.request_endpoint())
             .header("Content-Type", "application/json");
 
         match self.提供商.as_str() {
@@ -873,7 +879,7 @@ impl LLM会话 {
 
     /// 会话嵌入 URL：OpenAI 兼容 base + /embeddings。base 已带 /embeddings 原样；
     /// /chat/completions 结尾则替换为 /embeddings（允许用同一 chat 端点建嵌入会话）。
-    fn 嵌入端点(&self) -> String {
+    fn embed_endpoint(&self) -> String {
         let 基 = self.端点.trim_end_matches('/');
         if 基.ends_with("/embeddings") {
             基.to_string()
@@ -892,10 +898,10 @@ impl LLM会话 {
     /// 与 请求响应 一样夹一层**磁带（录制/回放/缓存）**：键 = 请求体 {"model","input"}
     /// 的哈希（复用 磁带::请求键），REPLAY/CACHE/RECORD 三开关语义完全一致。
     /// 没这层，课堂离线回放（QI_LLM_REPLAY=1 + 假 URL/KEY）就会真上网而废掉。
-    fn 嵌入(&self, 文本: &str) -> Result<Vec<f64>, String> {
+    fn embed(&self, 文本: &str) -> Result<Vec<f64>, String> {
         let 请求体 = json!({ "model": self.模型, "input": 文本 });
-        let 响应体 = self.嵌入请求响应(请求体)?;
-        Self::解析嵌入响应(&响应体)
+        let 响应体 = self.embed_request_response(请求体)?;
+        Self::parse_embed_response(&响应体)
     }
 
     /// 嵌入请求→响应体 Value，中间夹磁带闸（开关语义与非流式 请求响应 完全一致）：
@@ -904,14 +910,14 @@ impl LLM会话 {
     /// - QI_LLM_RECORD=1：总是真调，落磁带。
     /// 磁带文件由 QI_LLM_TAPE 指定（与对话共用同一文件；嵌入请求体不含 messages，
     /// 键空间自然与对话隔离，不会撞键）。
-    fn 嵌入请求响应(&self, 请求体: Value) -> Result<Value, String> {
-        let 键 = 磁带::请求键(&请求体);
-        let 回放 = 环境开(&["QI_LLM_REPLAY"]);
-        let 缓存 = 环境开(&["QI_LLM_CACHE"]);
-        let 录制 = 环境开(&["QI_LLM_RECORD"]);
+    fn embed_request_response(&self, 请求体: Value) -> Result<Value, String> {
+        let 键 = 磁带::request_key(&请求体);
+        let 回放 = env_flag_enabled(&["QI_LLM_REPLAY"]);
+        let 缓存 = env_flag_enabled(&["QI_LLM_CACHE"]);
+        let 录制 = env_flag_enabled(&["QI_LLM_RECORD"]);
 
         if 回放 || 缓存 {
-            if let Some(v) = 磁带::取兼容(&请求体, "") {
+            if let Some(v) = 磁带::get_compat(&请求体, "") {
                 return Ok(v);
             }
             if 回放 {
@@ -923,27 +929,27 @@ impl LLM会话 {
             // 缓存模式 miss：继续真调，下面会写回
         }
 
-        let 响应体 = self.嵌入发送(请求体)?;
+        let 响应体 = self.send_embed_request(请求体)?;
 
         if 录制 || 缓存 {
-            磁带::存(&键, &响应体);
+            磁带::put(&键, &响应体);
         }
         Ok(响应体)
     }
 
     /// 真打网络：POST {base}/embeddings（OpenAI 兼容），返回响应体 Value。
-    fn 嵌入发送(&self, 请求体: Value) -> Result<Value, String> {
+    fn send_embed_request(&self, 请求体: Value) -> Result<Value, String> {
         let 超时秒 = self
             .配置
             .get("timeout_secs")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(180);
-        let 客户端 = crate::io::tls_client::http客户端()
+        let 客户端 = crate::io::tls_client::build_http_client()
             .timeout(std::time::Duration::from_secs(超时秒))
             .build()
             .map_err(|e| format!("HTTP客户端构建失败: {}", e))?;
         let mut 请求构建器 = 客户端
-            .post(self.嵌入端点())
+            .post(self.embed_endpoint())
             .header("Content-Type", "application/json");
         if let Some(ref 密钥) = self.密钥 {
             请求构建器 = 请求构建器.header("Authorization", format!("Bearer {}", 密钥));
@@ -966,7 +972,7 @@ impl LLM会话 {
     }
 
     /// 解析嵌入响应体 → f64 向量：取 data[0].embedding。缺字段/含非数值 → Err。
-    fn 解析嵌入响应(体: &Value) -> Result<Vec<f64>, String> {
+    fn parse_embed_response(体: &Value) -> Result<Vec<f64>, String> {
         let 向量 = 体
             .get("data")
             .and_then(|d| d.get(0))
@@ -982,10 +988,10 @@ impl LLM会话 {
 
     /// 提取 assistant 消息并归一化为 OpenAI 消息形状（content 文本 + tool_calls），
     /// 下游（提取文本/工具派发/历史）无需感知提供商差异。
-    fn 提取消息(&self, 响应体: &Value) -> Result<Value, String> {
+    fn extract_message(&self, 响应体: &Value) -> Result<Value, String> {
         match self.提供商.as_str() {
-            "anthropic" => Self::提取Anthropic消息(响应体),
-            "gemini" => Self::提取Gemini消息(响应体),
+            "anthropic" => Self::extract_anthropic_message(响应体),
+            "gemini" => Self::extract_gemini_message(响应体),
             _ => 响应体
                 .get("choices")
                 .and_then(|choices| choices.get(0))
@@ -996,7 +1002,7 @@ impl LLM会话 {
     }
 
     /// Anthropic 响应：content 是块数组，text 块拼文本，tool_use 块 → tool_calls。
-    fn 提取Anthropic消息(响应体: &Value) -> Result<Value, String> {
+    fn extract_anthropic_message(响应体: &Value) -> Result<Value, String> {
         let 块列表 = 响应体
             .get("content")
             .and_then(|c| c.as_array())
@@ -1033,7 +1039,7 @@ impl LLM会话 {
     }
 
     /// Gemini 响应：candidates[0].content.parts，text 拼文本，functionCall → tool_calls。
-    fn 提取Gemini消息(响应体: &Value) -> Result<Value, String> {
+    fn extract_gemini_message(响应体: &Value) -> Result<Value, String> {
         let 部件列表 = 响应体
             .get("candidates")
             .and_then(|c| c.get(0))
@@ -1071,7 +1077,7 @@ impl LLM会话 {
         Ok(消息)
     }
 
-    fn 提取文本(消息: &Value) -> Result<String, String> {
+    fn extract_text(消息: &Value) -> Result<String, String> {
         Ok(消息
             .get("content")
             .and_then(|content| content.as_str())
@@ -1086,14 +1092,14 @@ impl LLM会话 {
     /// - QI_LLM_RECORD=1：总是真调 API，把 请求→响应 落磁带（供日后回放）。
     /// 磁带文件路径由 QI_LLM_TAPE 指定（默认 ./llm_tape.json）。流式走同一磁带文件，
     /// 但键加 "stream:" 前缀、值存内容块列表（见 打开流带磁带 / 流式磁带落盘）。
-    fn 请求响应(&self, 请求体: Value) -> Result<Value, String> {
-        let 键 = 磁带::请求键(&请求体);
-        let 回放 = 环境开(&["QI_LLM_REPLAY"]);
-        let 缓存 = 环境开(&["QI_LLM_CACHE"]);
-        let 录制 = 环境开(&["QI_LLM_RECORD"]);
+    fn request_response(&self, 请求体: Value) -> Result<Value, String> {
+        let 键 = 磁带::request_key(&请求体);
+        let 回放 = env_flag_enabled(&["QI_LLM_REPLAY"]);
+        let 缓存 = env_flag_enabled(&["QI_LLM_CACHE"]);
+        let 录制 = env_flag_enabled(&["QI_LLM_RECORD"]);
 
         if 回放 || 缓存 {
-            if let Some(v) = 磁带::取兼容(&请求体, "") {
+            if let Some(v) = 磁带::get_compat(&请求体, "") {
                 return Ok(v);
             }
             if 回放 {
@@ -1106,25 +1112,25 @@ impl LLM会话 {
         }
 
         let 响应体: Value = self
-            .发送请求体(请求体)?
+            .send_request_body(请求体)?
             .json()
             .map_err(|e| format!("解析响应失败: {}", e))?;
 
         if 录制 || 缓存 {
-            磁带::存(&键, &响应体);
+            磁带::put(&键, &响应体);
         }
         Ok(响应体)
     }
 
     /// 发送HTTP请求到LLM API（&mut：顺带记录本次 token 用量）
-    fn 调用API(&mut self, 提示: &str) -> Result<String, String> {
-        self.预算检查()?;
-        let 请求体 = self.构建请求体(提示, false, false);
-        let 响应体 = self.请求响应(请求体)?;
+    fn call_api(&mut self, 提示: &str) -> Result<String, String> {
+        self.check_budget()?;
+        let 请求体 = self.build_request_body(提示, false, false);
+        let 响应体 = self.request_response(请求体)?;
 
-        self.记账响应(&响应体);
-        let 消息 = self.提取消息(&响应体)?;
-        Self::提取文本(&消息)
+        self.record_response_usage(&响应体);
+        let 消息 = self.extract_message(&响应体)?;
+        Self::extract_text(&消息)
     }
 
     /// 一次请求多个候选回答（OpenAI 的 `n` 参数），返回全部候选的 content 文本。
@@ -1136,32 +1142,32 @@ impl LLM会话 {
     ///   数组，计费等于 n 次完整请求（prompt tokens 也乘 n），耗时线性叠加。
     ///
     /// 只负责取候选，不写历史 —— 历史语义由 FFI 层统一处理（只第一个候选入历史）。
-    fn 调用多候选API(&mut self, 提示: &str, n: i64) -> Result<Vec<String>, String> {
+    fn call_multi_candidate_api(&mut self, 提示: &str, n: i64) -> Result<Vec<String>, String> {
         let n = n.max(1);
         match self.提供商.as_str() {
             "anthropic" | "gemini" => {
                 // 无 n 语义的提供商：串行 n 次独立采样（每次各自过预算闸并记账）。
                 let mut 候选列表 = Vec::with_capacity(n as usize);
                 for _ in 0..n {
-                    候选列表.push(self.调用API(提示)?);
+                    候选列表.push(self.call_api(提示)?);
                 }
                 Ok(候选列表)
             }
             _ => {
-                self.预算检查()?;
-                let mut 请求体 = self.构建请求体(提示, false, false);
+                self.check_budget()?;
+                let mut 请求体 = self.build_request_body(提示, false, false);
                 请求体["n"] = json!(n);
-                let 响应体 = self.请求响应(请求体)?;
+                let 响应体 = self.request_response(请求体)?;
 
-                self.记账响应(&响应体);
-                Self::提取全部候选(&响应体)
+                self.record_response_usage(&响应体);
+                Self::extract_all_candidates(&响应体)
             }
         }
     }
 
     /// 解析 OpenAI 响应的**全部** choices（对话多候选专用，不再只看 choices[0]）：
     /// 每个 choice 取 message.content 文本；content 为 null（如纯 tool_calls）取空串。
-    fn 提取全部候选(响应体: &Value) -> Result<Vec<String>, String> {
+    fn extract_all_candidates(响应体: &Value) -> Result<Vec<String>, String> {
         let choices = 响应体
             .get("choices")
             .and_then(|c| c.as_array())
@@ -1184,45 +1190,45 @@ impl LLM会话 {
     /// 多模态图像对话：文本 + 单图 URL。内部以 OpenAI 多模态 content 数组为规范表示，
     /// 各提供商在 构建请求体带内容 分支里翻译形状。返回 (规范 user content, 回答文本)，
     /// user content 交由调用方入历史（后续追问带上下文）。
-    fn 调用图像API(
+    fn call_vision_api(
         &mut self, 提示: &str, 图像URL: &str
     ) -> Result<(Value, String), String> {
-        self.预算检查()?;
+        self.check_budget()?;
         let 用户内容 = json!([
             {"type": "text", "text": 提示},
             {"type": "image_url", "image_url": {"url": 图像URL}}
         ]);
-        let 请求体 = self.构建请求体带内容(Some(用户内容.clone()), false, false);
-        let 响应体 = self.请求响应(请求体)?;
+        let 请求体 = self.build_request_body_with_content(Some(用户内容.clone()), false, false);
+        let 响应体 = self.request_response(请求体)?;
 
-        self.记账响应(&响应体);
-        let 消息 = self.提取消息(&响应体)?;
-        let 文本 = Self::提取文本(&消息)?;
+        self.record_response_usage(&响应体);
+        let 消息 = self.extract_message(&响应体)?;
+        let 文本 = Self::extract_text(&消息)?;
         Ok((用户内容, 文本))
     }
 
     /// 带工具定义发送请求，返回完整 assistant message JSON（&mut：记录用量）
-    fn 调用工具API(&mut self, 提示: &str) -> Result<Value, String> {
-        self.预算检查()?;
-        let 请求体 = self.构建请求体(提示, false, true);
-        let 响应体 = self.请求响应(请求体)?;
+    fn call_tools_api(&mut self, 提示: &str) -> Result<Value, String> {
+        self.check_budget()?;
+        let 请求体 = self.build_request_body(提示, false, true);
+        let 响应体 = self.request_response(请求体)?;
 
-        self.记账响应(&响应体);
-        self.提取消息(&响应体)
+        self.record_response_usage(&响应体);
+        self.extract_message(&响应体)
     }
 
     /// 继续工具对话，通常在添加 tool 结果后调用（&mut：记录用量）
-    fn 继续工具API(&mut self) -> Result<Value, String> {
-        self.预算检查()?;
-        let 请求体 = self.构建继续请求体(true);
-        let 响应体 = self.请求响应(请求体)?;
+    fn continue_tools_api(&mut self) -> Result<Value, String> {
+        self.check_budget()?;
+        let 请求体 = self.build_continue_request_body(true);
+        let 响应体 = self.request_response(请求体)?;
 
-        self.记账响应(&响应体);
-        self.提取消息(&响应体)
+        self.record_response_usage(&响应体);
+        self.extract_message(&响应体)
     }
 }
 
-struct LLM流 {
+struct LlmStream {
     会话句柄: i64,
     提示: String,
     /// 真流有 HTTP 响应；磁带回放流没有（None），块在创建时灌入 待返回。
@@ -1243,8 +1249,8 @@ struct LLM流 {
     cancel_token: Option<i64>,
 }
 
-impl LLM流 {
-    fn 创建(
+impl LlmStream {
+    fn new(
         会话句柄: i64,
         提示: String,
         响应: Option<reqwest::blocking::Response>,
@@ -1271,7 +1277,7 @@ impl LLM流 {
     /// 磁带回放流：不打 HTTP。录制的内容块整队灌入 待返回，工具分块直接恢复；
     /// 完成 置真 → 读取下个片段 逐块 pop，队列见底返回 None（与真流行为一致），
     /// 关流照常走 保存流历史（多轮课件的会话历史不断裂）。
-    fn 创建回放(
+    fn new_replay(
         会话句柄: i64,
         提示: String,
         块列表: Vec<String>,
@@ -1279,14 +1285,14 @@ impl LLM流 {
         带工具: bool,
         是续传: bool,
     ) -> Self {
-        let mut 流 = Self::创建(会话句柄, 提示, None, 带工具, 是续传);
+        let mut 流 = Self::new(会话句柄, 提示, None, 带工具, 是续传);
         流.待返回 = 块列表.into();
         流.工具分块 = 工具调用;
         流.完成 = true;
         流
     }
 
-    fn 读取下个片段(&mut self) -> Result<Option<String>, String> {
+    fn read_next_chunk(&mut self) -> Result<Option<String>, String> {
         loop {
             if self
                 .cancel_token
@@ -1327,11 +1333,11 @@ impl LLM流 {
             }
 
             self.缓冲.push_str(&String::from_utf8_lossy(&字节[..数量]));
-            self.解析缓冲();
+            self.parse_buffer();
         }
     }
 
-    fn 查找事件分隔符(文本: &str) -> Option<(usize, usize)> {
+    fn find_sse_delimiter(文本: &str) -> Option<(usize, usize)> {
         let 双换行 = 文本.find("\n\n").map(|pos| (pos, 2));
         let 双回车换行 = 文本.find("\r\n\r\n").map(|pos| (pos, 4));
         match (双换行, 双回车换行) {
@@ -1342,8 +1348,8 @@ impl LLM流 {
         }
     }
 
-    fn 解析缓冲(&mut self) {
-        while let Some((位置, 分隔长度)) = Self::查找事件分隔符(&self.缓冲) {
+    fn parse_buffer(&mut self) {
+        while let Some((位置, 分隔长度)) = Self::find_sse_delimiter(&self.缓冲) {
             let 事件 = self.缓冲[..位置].to_string();
             self.缓冲.drain(..位置 + 分隔长度);
 
@@ -1413,7 +1419,7 @@ impl LLM流 {
     }
 
     /// 把累积的内容 + 工具分块拼成完整 assistant 消息（OpenAI 格式），供上层派发工具/入历史。
-    fn 组装助手消息(&self) -> Value {
+    fn assemble_assistant_msg(&self) -> Value {
         let mut 消息 = json!({ "role": "assistant" });
         if self.累计.is_empty() {
             消息["content"] = Value::Null;
@@ -1439,23 +1445,23 @@ impl LLM流 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum 可靠流决议 {
+enum ReliableStreamResolution {
     待定,
     已提交,
     已放弃,
 }
 
-struct 可靠流元数据 {
+struct ReliableStreamMeta {
     下个序号: i64,
     状态: String,
     终止: bool,
-    决议: 可靠流决议,
+    决议: ReliableStreamResolution,
     文本: String,
     工具分块: Vec<(String, String, String)>,
     用量: Option<(i64, i64, i64)>,
 }
 
-struct 可靠流 {
+struct ReliableStream {
     会话句柄: i64,
     打开时历史版本: i64,
     待提交消息: Vec<Value>,
@@ -1463,11 +1469,11 @@ struct 可靠流 {
     发送器: crossbeam::channel::Sender<String>,
     发送锁: Mutex<()>,
     已取消: AtomicBool,
-    元数据: Mutex<可靠流元数据>,
+    元数据: Mutex<ReliableStreamMeta>,
 }
 
-impl 可靠流 {
-    fn 新建(
+impl ReliableStream {
+    fn new(
         会话句柄: i64, 打开时历史版本: i64, 待提交消息: Vec<Value>
     ) -> Arc<Self> {
         let (发送器, 接收器) = crossbeam::channel::bounded(64);
@@ -1479,11 +1485,11 @@ impl 可靠流 {
             发送器,
             发送锁: Mutex::new(()),
             已取消: AtomicBool::new(false),
-            元数据: Mutex::new(可靠流元数据 {
+            元数据: Mutex::new(ReliableStreamMeta {
                 下个序号: 1,
                 状态: "opening".to_string(),
                 终止: false,
-                决议: 可靠流决议::待定,
+                决议: ReliableStreamResolution::待定,
                 文本: String::new(),
                 工具分块: Vec::new(),
                 用量: None,
@@ -1491,7 +1497,7 @@ impl 可靠流 {
         })
     }
 
-    fn 发送事件(&self, 类型: &str, 载荷: Value, 终止状态: Option<&str>) -> bool {
+    fn send_event(&self, 类型: &str, 载荷: Value, 终止状态: Option<&str>) -> bool {
         let _发送守卫 = self.发送锁.lock().unwrap();
         let 事件 = {
             let mut 元数据 = self.元数据.lock().unwrap();
@@ -1511,20 +1517,20 @@ impl 可靠流 {
         self.发送器.send(事件).is_ok()
     }
 
-    fn 发送终止异步(
+    fn send_terminal_async(
         self: &Arc<Self>, 类型: &'static str, 载荷: Value, 状态: &'static str
     ) {
         let 流 = self.clone();
         thread::spawn(move || {
-            let _ = 流.发送事件(类型, 载荷, Some(状态));
+            let _ = 流.send_event(类型, 载荷, Some(状态));
         });
     }
 
-    fn 累积文本(&self, 文本: &str) {
+    fn accum_text(&self, 文本: &str) {
         self.元数据.lock().unwrap().文本.push_str(文本);
     }
 
-    fn 累积工具(&self, tc: &Value) -> Value {
+    fn accum_tool(&self, tc: &Value) -> Value {
         let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
         let mut 元数据 = self.元数据.lock().unwrap();
         while 元数据.工具分块.len() <= idx {
@@ -1561,11 +1567,11 @@ impl 可靠流 {
         })
     }
 
-    fn 设置用量(&self, 用量: (i64, i64, i64)) {
+    fn set_usage(&self, 用量: (i64, i64, i64)) {
         self.元数据.lock().unwrap().用量 = Some(用量);
     }
 
-    fn 从元数据组装助手消息(元数据: &可靠流元数据) -> Value {
+    fn assemble_assistant_msg_from_meta(元数据: &ReliableStreamMeta) -> Value {
         let mut 消息 = json!({"role": "assistant"});
         消息["content"] = if 元数据.文本.is_empty() && !元数据.工具分块.is_empty() {
             Value::Null
@@ -1590,15 +1596,15 @@ impl 可靠流 {
         消息
     }
 
-    fn 快照(&self) -> Value {
+    fn snapshot(&self) -> Value {
         let 元数据 = self.元数据.lock().unwrap();
         json!({
             "version": 2,
             "state": 元数据.状态,
             "terminal": 元数据.终止,
             "cancel_requested": self.已取消.load(Ordering::Acquire),
-            "committed": 元数据.决议 == 可靠流决议::已提交,
-            "aborted": 元数据.决议 == 可靠流决议::已放弃,
+            "committed": 元数据.决议 == ReliableStreamResolution::已提交,
+            "aborted": 元数据.决议 == ReliableStreamResolution::已放弃,
             "history_revision": self.打开时历史版本,
             "text": 元数据.文本,
             "usage": 元数据.用量.map(|(p, c, t)| json!({
@@ -1608,18 +1614,20 @@ impl 可靠流 {
     }
 }
 
-fn 可靠流错误(流: &Arc<可靠流>, 代码: &str, 消息: impl Into<String>) {
-    流.发送事件(
+fn reliable_stream_err(流: &Arc<ReliableStream>, 代码: &str, 消息: impl Into<String>) {
+    流.send_event(
         "error",
         json!({"code": 代码, "message": 消息.into()}),
         Some("error"),
     );
 }
 
-fn 处理OpenAI事件(流: &Arc<可靠流>, 数据: &str, 已完成选择: &mut bool) -> bool {
+fn handle_openai_sse_event(
+    流: &Arc<ReliableStream>, 数据: &str, 已完成选择: &mut bool
+) -> bool {
     if 数据 == "[DONE]" {
         if !*已完成选择 {
-            可靠流错误(
+            reliable_stream_err(
                 流,
                 "missing_finish_state",
                 "收到 [DONE]，但没有完成的 choice/finish_reason",
@@ -1628,21 +1636,21 @@ fn 处理OpenAI事件(流: &Arc<可靠流>, 数据: &str, 已完成选择: &mut 
         }
         let 用量未知 = 流.元数据.lock().unwrap().用量.is_none();
         if 用量未知 {
-            流.发送事件("usage", json!({"status": "usage_unknown"}), None);
+            流.send_event("usage", json!({"status": "usage_unknown"}), None);
         }
-        流.发送事件("response.completed", json!({}), Some("completed"));
+        流.send_event("response.completed", json!({}), Some("completed"));
         return true;
     }
 
     let 帧: Value = match serde_json::from_str(数据) {
         Ok(v) => v,
         Err(e) => {
-            可靠流错误(流, "invalid_sse_json", format!("无效 SSE JSON: {}", e));
+            reliable_stream_err(流, "invalid_sse_json", format!("无效 SSE JSON: {}", e));
             return true;
         }
     };
     if let Some(错误) = 帧.get("error") {
-        可靠流错误(流, "provider_error", 错误.to_string());
+        reliable_stream_err(流, "provider_error", 错误.to_string());
         return true;
     }
     if let Some(用量值) = 帧.get("usage").filter(|v| !v.is_null()) {
@@ -1658,8 +1666,8 @@ fn 处理OpenAI事件(流: &Arc<可靠流>, 数据: &str, 已完成选择: &mut 
             .get("total_tokens")
             .and_then(Value::as_i64)
             .unwrap_or(p + c);
-        流.设置用量((p, c, t));
-        流.发送事件(
+        流.set_usage((p, c, t));
+        流.send_event(
             "usage",
             json!({"status": "known", "prompt_tokens": p, "completion_tokens": c, "total_tokens": t}),
             None,
@@ -1673,14 +1681,14 @@ fn 处理OpenAI事件(流: &Arc<可靠流>, 数据: &str, 已完成选择: &mut 
             if let Some(delta) = choice.get("delta") {
                 if let Some(文本) = delta.get("content").and_then(Value::as_str) {
                     if !文本.is_empty() {
-                        流.累积文本(文本);
-                        流.发送事件("text.delta", json!({"text": 文本}), None);
+                        流.accum_text(文本);
+                        流.send_event("text.delta", json!({"text": 文本}), None);
                     }
                 }
                 if let Some(工具) = delta.get("tool_calls").and_then(Value::as_array) {
                     for tc in 工具 {
-                        let 载荷 = 流.累积工具(tc);
-                        流.发送事件("tool_call.delta", 载荷, None);
+                        let 载荷 = 流.accum_tool(tc);
+                        流.send_event("tool_call.delta", 载荷, None);
                     }
                 }
             }
@@ -1689,21 +1697,21 @@ fn 处理OpenAI事件(流: &Arc<可靠流>, 数据: &str, 已完成选择: &mut 
     false
 }
 
-fn 运行可靠流工作线程(流: Arc<可靠流>, 会话: LLM会话, 请求体: Value) {
+fn run_reliable_stream_worker(流: Arc<ReliableStream>, 会话: LlmSession, 请求体: Value) {
     let cancel_tok = 会话.cancel_token_handle();
     if let Some(tok) = cancel_tok {
         if crate::stdlib::cancel_ffi::is_token_cancelled(tok) {
             流.已取消.store(true, Ordering::Release);
             let reason = crate::stdlib::cancel_ffi::token_reason(tok);
-            流.发送事件("cancelled", json!({"reason": reason}), Some("cancelled"));
+            流.send_event("cancelled", json!({"reason": reason}), Some("cancelled"));
             return;
         }
     }
-    let mut 响应 = match 会话.发送请求体(请求体) {
+    let mut 响应 = match 会话.send_request_body(请求体) {
         Ok(v) => v,
         Err(e) => {
             if !流.已取消.load(Ordering::Acquire) {
-                可靠流错误(&流, "transport_error", e);
+                reliable_stream_err(&流, "transport_error", e);
             }
             return;
         }
@@ -1711,7 +1719,7 @@ fn 运行可靠流工作线程(流: Arc<可靠流>, 会话: LLM会话, 请求体
     if 流.已取消.load(Ordering::Acquire) {
         return;
     }
-    流.发送事件(
+    流.send_event(
         "response.started",
         json!({"status": 响应.status().as_u16()}),
         None,
@@ -1727,7 +1735,7 @@ fn 运行可靠流工作线程(流: Arc<可靠流>, 会话: LLM会话, 请求体
             if crate::stdlib::cancel_ffi::is_token_cancelled(tok) {
                 流.已取消.store(true, Ordering::Release);
                 let reason = crate::stdlib::cancel_ffi::token_reason(tok);
-                流.发送事件("cancelled", json!({"reason": reason}), Some("cancelled"));
+                流.send_event("cancelled", json!({"reason": reason}), Some("cancelled"));
                 return;
             }
         }
@@ -1736,7 +1744,7 @@ fn 运行可靠流工作线程(流: Arc<可靠流>, 会话: LLM会话, 请求体
             Ok(n) => n,
             Err(e) => {
                 if !流.已取消.load(Ordering::Acquire) {
-                    可靠流错误(&流, "transport_error", format!("读取流失败: {}", e));
+                    reliable_stream_err(&流, "transport_error", format!("读取流失败: {}", e));
                 }
                 return;
             }
@@ -1745,7 +1753,7 @@ fn 运行可靠流工作线程(流: Arc<可靠流>, 会话: LLM会话, 请求体
             break;
         }
         缓冲.push_str(&String::from_utf8_lossy(&字节[..数量]));
-        while let Some((位置, 分隔长度)) = LLM流::查找事件分隔符(&缓冲) {
+        while let Some((位置, 分隔长度)) = LlmStream::find_sse_delimiter(&缓冲) {
             let 事件 = 缓冲[..位置].to_string();
             缓冲.drain(..位置 + 分隔长度);
             let mut 数据 = String::new();
@@ -1760,17 +1768,17 @@ fn 运行可靠流工作线程(流: Arc<可靠流>, 会话: LLM会话, 请求体
             if 数据.is_empty() {
                 continue;
             }
-            if 处理OpenAI事件(&流, &数据, &mut 已完成选择) {
+            if handle_openai_sse_event(&流, &数据, &mut 已完成选择) {
                 return;
             }
         }
     }
     if !流.已取消.load(Ordering::Acquire) {
-        可靠流错误(&流, "unexpected_eof", "流在 [DONE] 前结束");
+        reliable_stream_err(&流, "unexpected_eof", "流在 [DONE] 前结束");
     }
 }
 
-fn 转为C字符串指针(文本: String) -> *mut c_char {
+fn to_c_str_ptr(文本: String) -> *mut c_char {
     // 去掉内部 NUL（与旧 CString 语义一致，避免 C 侧 strlen 截断歧义）
     if 文本.contains('\0') {
         crate::stdlib::qi_str::rc_cstr_from_string(文本.replace('\0', ""))
@@ -1779,7 +1787,7 @@ fn 转为C字符串指针(文本: String) -> *mut c_char {
     }
 }
 
-fn 工具安全名称(名称: &str) -> String {
+fn sanitize_tool_name(名称: &str) -> String {
     if !名称.is_empty()
         && 名称
             .chars()
@@ -1795,8 +1803,8 @@ fn 工具安全名称(名称: &str) -> String {
     安全名称
 }
 
-fn 保存流历史(流: &LLM流) {
-    let mut 会话池 = 获取会话池().lock().unwrap();
+fn save_stream_history(流: &LlmStream) {
+    let mut 会话池 = get_session_pool().lock().unwrap();
     if let Some(会话) = 会话池.get_mut(&流.会话句柄) {
         if 流.带工具 {
             // 工具流：assistant 消息要带 tool_calls，否则后续 continue / tool 结果无法对齐。
@@ -1806,7 +1814,7 @@ fn 保存流历史(流: &LLM流) {
                     .历史
                     .push(json!({ "role": "user", "content": 流.提示 }));
             }
-            会话.历史.push(流.组装助手消息());
+            会话.历史.push(流.assemble_assistant_msg());
         } else {
             // 纯文本流（流式问）：只存内容。
             if 流.累计.is_empty() {
@@ -1827,15 +1835,15 @@ fn 保存流历史(流: &LLM流) {
 
 /// 流式磁带键：请求键 已剔除 stream 字段，同一请求体的流式/非流式会同键——
 /// 加 "stream:" 前缀把两个键空间隔离（非流式存整响应 JSON，流式存块列表）。
-fn 流式磁带键(请求体: &Value) -> String {
-    format!("stream:{}", 磁带::请求键(请求体))
+fn stream_tape_key(请求体: &Value) -> String {
+    format!("stream:{}", 磁带::request_key(请求体))
 }
 
 /// 磁带值 → (内容块列表, 工具分块)。两种形状：
 /// - 纯文本流：["块", ...]
 /// - 工具流：{"chunks": [...], "tool_calls": [OpenAI tool_call, ...]}
-fn 解析流式磁带值(值: &Value) -> (Vec<String>, Vec<(String, String, String)>) {
-    fn 取块(v: &Value) -> Vec<String> {
+fn parse_stream_tape_val(值: &Value) -> (Vec<String>, Vec<(String, String, String)>) {
+    fn take_chunk(v: &Value) -> Vec<String> {
         v.as_array()
             .map(|a| {
                 a.iter()
@@ -1845,9 +1853,9 @@ fn 解析流式磁带值(值: &Value) -> (Vec<String>, Vec<(String, String, Stri
             .unwrap_or_default()
     }
     match 值 {
-        Value::Array(_) => (取块(值), Vec::new()),
+        Value::Array(_) => (take_chunk(值), Vec::new()),
         Value::Object(m) => {
-            let 块 = m.get("chunks").map(取块).unwrap_or_default();
+            let 块 = m.get("chunks").map(take_chunk).unwrap_or_default();
             let 调用 = m
                 .get("tool_calls")
                 .and_then(|v| v.as_array())
@@ -1885,18 +1893,18 @@ fn 解析流式磁带值(值: &Value) -> (Vec<String>, Vec<(String, String, Stri
 /// - QI_LLM_REPLAY / QI_LLM_CACHE 命中 → 回放流，不打 HTTP；
 /// - QI_LLM_REPLAY 未命中 → Err（含"磁带回放未命中"）；
 /// - 否则真调 HTTP；QI_LLM_RECORD / QI_LLM_CACHE 下装上 磁带键，关流时落盘。
-fn 打开流带磁带(
-    会话: &LLM会话,
+fn open_stream_with_tape(
+    会话: &LlmSession,
     会话句柄: i64,
     提示: String,
     请求体: Value,
     带工具: bool,
     是续传: bool,
-) -> Result<LLM流, String> {
-    let 键 = 流式磁带键(&请求体);
-    let 回放 = 环境开(&["QI_LLM_REPLAY"]);
-    let 缓存 = 环境开(&["QI_LLM_CACHE"]);
-    let 录制 = 环境开(&["QI_LLM_RECORD"]);
+) -> Result<LlmStream, String> {
+    let 键 = stream_tape_key(&请求体);
+    let 回放 = env_flag_enabled(&["QI_LLM_REPLAY"]);
+    let 缓存 = env_flag_enabled(&["QI_LLM_CACHE"]);
+    let 录制 = env_flag_enabled(&["QI_LLM_RECORD"]);
 
     if let Some(tok) = 会话.cancel_token_handle() {
         if crate::stdlib::cancel_ffi::is_token_cancelled(tok) {
@@ -1908,9 +1916,9 @@ fn 打开流带磁带(
     }
 
     if 回放 || 缓存 {
-        if let Some(值) = 磁带::取兼容(&请求体, "stream:") {
-            let (块列表, 工具调用) = 解析流式磁带值(&值);
-            let mut 流 = LLM流::创建回放(会话句柄, 提示, 块列表, 工具调用, 带工具, 是续传);
+        if let Some(值) = 磁带::get_compat(&请求体, "stream:") {
+            let (块列表, 工具调用) = parse_stream_tape_val(&值);
+            let mut 流 = LlmStream::new_replay(会话句柄, 提示, 块列表, 工具调用, 带工具, 是续传);
             流.cancel_token = 会话.cancel_token_handle();
             return Ok(流);
         }
@@ -1923,8 +1931,8 @@ fn 打开流带磁带(
         // 缓存模式 miss：继续真调，关流时写回
     }
 
-    let 响应 = 会话.发送请求体(请求体)?;
-    let mut 流 = LLM流::创建(会话句柄, 提示, Some(响应), 带工具, 是续传);
+    let 响应 = 会话.send_request_body(请求体)?;
+    let mut 流 = LlmStream::new(会话句柄, 提示, Some(响应), 带工具, 是续传);
     流.cancel_token = 会话.cancel_token_handle();
     if 录制 || 缓存 {
         流.磁带键 = Some(键);
@@ -1935,21 +1943,21 @@ fn 打开流带磁带(
 /// 录制模式关流时把整条流落盘。只在流读尽（完成）时写——半途关流不录，
 /// 避免磁带里存下截断的回答。纯文本流存块数组；工具流连 tool_calls 一起存，
 /// 回放时 组装助手消息 / 保存流历史 才能复原完整 assistant 消息。
-fn 流式磁带落盘(流: &LLM流) {
+fn flush_stream_tape(流: &LlmStream) {
     let Some(键) = &流.磁带键 else { return };
     if !流.完成 {
         return;
     }
     let 值 = if 流.带工具 {
         let mut 对象 = json!({ "chunks": 流.录制块 });
-        if let Some(调用) = 流.组装助手消息().get("tool_calls") {
+        if let Some(调用) = 流.assemble_assistant_msg().get("tool_calls") {
             对象["tool_calls"] = 调用.clone();
         }
         对象
     } else {
         json!(流.录制块)
     };
-    磁带::存(键, &值);
+    磁带::put(键, &值);
 }
 
 /// 创建LLM会话
@@ -1984,13 +1992,13 @@ pub extern "C" fn qi_llm_create_session(
             }
         };
 
-        let 会话 = LLM会话::创建(端点, 模型, 密钥);
+        let 会话 = LlmSession::new(端点, 模型, 密钥);
 
-        let mut 计数器 = 获取会话计数器().lock().unwrap();
+        let mut 计数器 = get_session_counter().lock().unwrap();
         *计数器 += 1;
         let 句柄 = *计数器;
 
-        let mut 会话池 = 获取会话池().lock().unwrap();
+        let mut 会话池 = get_session_pool().lock().unwrap();
         会话池.insert(句柄, 会话);
 
         句柄
@@ -2007,16 +2015,16 @@ pub extern "C" fn qi_llm_create_session(
 #[no_mangle]
 pub extern "C" fn qi_llm_chat(session_handle: i64, prompt: *const c_char) -> *mut c_char {
     if prompt.is_null() {
-        return 转为C字符串指针("LLM调用失败: 提示为空".to_string());
+        return to_c_str_ptr("LLM调用失败: 提示为空".to_string());
     }
 
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
 
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         unsafe {
             let 提示 = CStr::from_ptr(prompt).to_string_lossy().to_string();
 
-            match 会话.调用API(&提示) {
+            match 会话.call_api(&提示) {
                 Ok(响应) => {
                     // 添加到历史
                     会话.历史.push(json!({
@@ -2029,17 +2037,17 @@ pub extern "C" fn qi_llm_chat(session_handle: i64, prompt: *const c_char) -> *mu
                     }));
                     会话.历史版本 += 1;
 
-                    return 转为C字符串指针(响应);
+                    return to_c_str_ptr(响应);
                 }
                 Err(错误) => {
                     let 错误信息 = format!("LLM调用失败: {}", 错误);
-                    return 转为C字符串指针(错误信息);
+                    return to_c_str_ptr(错误信息);
                 }
             }
         }
     }
 
-    转为C字符串指针("LLM调用失败: 无效会话句柄".to_string())
+    to_c_str_ptr("LLM调用失败: 无效会话句柄".to_string())
 }
 
 /// 一次请求多个候选回答（OpenAI 的 `n` 参数）
@@ -2068,17 +2076,17 @@ pub extern "C" fn qi_llm_chat_choices(
     n: i64,
 ) -> *mut c_char {
     if prompt.is_null() {
-        return 转为C字符串指针("LLM调用失败: 提示为空".to_string());
+        return to_c_str_ptr("LLM调用失败: 提示为空".to_string());
     }
 
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
 
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         let 提示 = unsafe { CStr::from_ptr(prompt) }
             .to_string_lossy()
             .to_string();
 
-        return match 会话.调用多候选API(&提示, n) {
+        return match 会话.call_multi_candidate_api(&提示, n) {
             Ok(候选列表) => {
                 // 只把第一个候选进历史（见函数文档），其余候选仅作返回值。
                 会话.历史.push(json!({
@@ -2091,21 +2099,19 @@ pub extern "C" fn qi_llm_chat_choices(
                 }));
                 会话.历史版本 += 1;
 
-                转为C字符串指针(
-                    serde_json::to_string(&候选列表).unwrap_or_else(|_| "[]".to_string()),
-                )
+                to_c_str_ptr(serde_json::to_string(&候选列表).unwrap_or_else(|_| "[]".to_string()))
             }
-            Err(错误) => 转为C字符串指针(format!("LLM调用失败: {}", 错误)),
+            Err(错误) => to_c_str_ptr(format!("LLM调用失败: {}", 错误)),
         };
     }
 
-    转为C字符串指针("LLM调用失败: 无效会话句柄".to_string())
+    to_c_str_ptr("LLM调用失败: 无效会话句柄".to_string())
 }
 
 /// 按 Qi 数组内存布局（`[长度:i64][elem0:8字节]...`，浮点槽存 f64 位模式）
 /// 分配一个浮点数组，经 qi_obj_alloc（带 RC header，rc=1 交出）。
 /// 与 向量模块 FFI 的返回数组同构，QI_ARC=1 时 codegen 可正确回收。
-fn 新建浮点数组(元素: &[f64]) -> *mut u8 {
+fn new_float_array(元素: &[f64]) -> *mut u8 {
     use super::rc_obj::qi_obj_alloc;
     let n = 元素.len();
     let p = qi_obj_alloc(((n + 1) * 8) as i64);
@@ -2125,21 +2131,21 @@ fn 新建浮点数组(元素: &[f64]) -> *mut u8 {
 pub extern "C" fn qi_llm_embed(session_handle: i64, text: *const c_char) -> *mut u8 {
     if text.is_null() {
         eprintln!("[qi-llm] 嵌入失败: 文本为空指针");
-        return 新建浮点数组(&[]);
+        return new_float_array(&[]);
     }
     let 文本 = unsafe { CStr::from_ptr(text).to_string_lossy().to_string() };
-    let 会话池 = 获取会话池().lock().unwrap();
+    let 会话池 = get_session_pool().lock().unwrap();
     if let Some(会话) = 会话池.get(&session_handle) {
-        match 会话.嵌入(&文本) {
-            Ok(v) => 新建浮点数组(&v),
+        match 会话.embed(&文本) {
+            Ok(v) => new_float_array(&v),
             Err(e) => {
                 eprintln!("[qi-llm] 嵌入失败: {}", e);
-                新建浮点数组(&[])
+                new_float_array(&[])
             }
         }
     } else {
         eprintln!("[qi-llm] 嵌入失败: 无效会话句柄 {}", session_handle);
-        新建浮点数组(&[])
+        new_float_array(&[])
     }
 }
 
@@ -2154,17 +2160,17 @@ pub extern "C" fn qi_llm_chat_image(
     image_url: *const c_char,
 ) -> *mut c_char {
     if prompt.is_null() || image_url.is_null() {
-        return 转为C字符串指针("LLM调用失败: 提示或图像URL为空".to_string());
+        return to_c_str_ptr("LLM调用失败: 提示或图像URL为空".to_string());
     }
 
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
 
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         unsafe {
             let 提示 = CStr::from_ptr(prompt).to_string_lossy().to_string();
             let 图像 = CStr::from_ptr(image_url).to_string_lossy().to_string();
 
-            match 会话.调用图像API(&提示, &图像) {
+            match 会话.call_vision_api(&提示, &图像) {
                 Ok((用户内容, 响应)) => {
                     会话.历史.push(json!({
                         "role": "user",
@@ -2176,16 +2182,16 @@ pub extern "C" fn qi_llm_chat_image(
                     }));
                     会话.历史版本 += 1;
 
-                    return 转为C字符串指针(响应);
+                    return to_c_str_ptr(响应);
                 }
                 Err(错误) => {
-                    return 转为C字符串指针(format!("LLM调用失败: {}", 错误));
+                    return to_c_str_ptr(format!("LLM调用失败: {}", 错误));
                 }
             }
         }
     }
 
-    转为C字符串指针("LLM调用失败: 无效会话句柄".to_string())
+    to_c_str_ptr("LLM调用失败: 无效会话句柄".to_string())
 }
 
 /// 打开 v2 OpenAI-compatible SSE 流。request_json 可传完整请求体，或传
@@ -2203,7 +2209,7 @@ pub extern "C" fn qi_llm_stream_v2_open(session_handle: i64, request_json: *cons
         _ => return -1,
     };
     let (会话, 历史版本) = {
-        let 会话池 = 获取会话池().lock().unwrap();
+        let 会话池 = get_session_pool().lock().unwrap();
         match 会话池.get(&session_handle) {
             Some(v) => (v.clone(), v.历史版本),
             None => return -1,
@@ -2243,7 +2249,7 @@ pub extern "C" fn qi_llm_stream_v2_open(session_handle: i64, request_json: *cons
             .and_then(Value::as_bool)
             .unwrap_or(false);
         (
-            会话.构建请求体(&提示, true, 带工具),
+            会话.build_request_body(&提示, true, 带工具),
             vec![json!({"role": "user", "content": 提示})],
         )
     };
@@ -2255,10 +2261,13 @@ pub extern "C" fn qi_llm_stream_v2_open(session_handle: i64, request_json: *cons
         请求体["stream_options"] = json!({"include_usage": true});
     }
 
-    let 流 = 可靠流::新建(session_handle, 历史版本, 待提交消息);
-    let 句柄 = 分配可靠流句柄();
-    获取可靠流池().lock().unwrap().insert(句柄, 流.clone());
-    thread::spawn(move || 运行可靠流工作线程(流, 会话, 请求体));
+    let 流 = ReliableStream::new(session_handle, 历史版本, 待提交消息);
+    let 句柄 = alloc_reliable_stream_handle();
+    get_reliable_stream_pool()
+        .lock()
+        .unwrap()
+        .insert(句柄, 流.clone());
+    thread::spawn(move || run_reliable_stream_worker(流, 会话, 请求体));
     句柄
 }
 
@@ -2266,21 +2275,21 @@ pub extern "C" fn qi_llm_stream_v2_open(session_handle: i64, request_json: *cons
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_v2_next_event(stream_handle: i64) -> *mut c_char {
     let 流 = {
-        let 池 = 获取可靠流池().lock().unwrap();
+        let 池 = get_reliable_stream_pool().lock().unwrap();
         池.get(&stream_handle).cloned()
     };
     let Some(流) = 流 else {
-        return 转为C字符串指针(String::new());
+        return to_c_str_ptr(String::new());
     };
     {
         let _发送守卫 = 流.发送锁.lock().unwrap();
         if 流.元数据.lock().unwrap().终止 && 流.接收器.is_empty() {
-            return 转为C字符串指针(String::new());
+            return to_c_str_ptr(String::new());
         }
     }
     match 流.接收器.recv() {
-        Ok(事件) => 转为C字符串指针(事件),
-        Err(_) => 转为C字符串指针(String::new()),
+        Ok(事件) => to_c_str_ptr(事件),
+        Err(_) => to_c_str_ptr(String::new()),
     }
 }
 
@@ -2292,16 +2301,16 @@ pub extern "C" fn qi_llm_stream_v2_next_event_timeout(
     timeout_ms: i64,
 ) -> *mut c_char {
     let 流 = {
-        let 池 = 获取可靠流池().lock().unwrap();
+        let 池 = get_reliable_stream_pool().lock().unwrap();
         池.get(&stream_handle).cloned()
     };
     let Some(流) = 流 else {
-        return 转为C字符串指针(String::new());
+        return to_c_str_ptr(String::new());
     };
     {
         let _发送守卫 = 流.发送锁.lock().unwrap();
         if 流.元数据.lock().unwrap().终止 && 流.接收器.is_empty() {
-            return 转为C字符串指针(String::new());
+            return to_c_str_ptr(String::new());
         }
     }
     let 等待毫秒 = timeout_ms.max(0) as u64;
@@ -2309,14 +2318,12 @@ pub extern "C" fn qi_llm_stream_v2_next_event_timeout(
         .接收器
         .recv_timeout(std::time::Duration::from_millis(等待毫秒))
     {
-        Ok(事件) => 转为C字符串指针(事件),
-        Err(crossbeam::channel::RecvTimeoutError::Timeout) => 转为C字符串指针(
+        Ok(事件) => to_c_str_ptr(事件),
+        Err(crossbeam::channel::RecvTimeoutError::Timeout) => to_c_str_ptr(
             json!({"version": 2, "type": "poll.timeout", "payload": {"timeout_ms": 等待毫秒}})
                 .to_string(),
         ),
-        Err(crossbeam::channel::RecvTimeoutError::Disconnected) => {
-            转为C字符串指针(String::new())
-        }
+        Err(crossbeam::channel::RecvTimeoutError::Disconnected) => to_c_str_ptr(String::new()),
     }
 }
 
@@ -2324,7 +2331,7 @@ pub extern "C" fn qi_llm_stream_v2_next_event_timeout(
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_v2_cancel(stream_handle: i64, reason: *const c_char) -> i64 {
     let 流 = {
-        let 池 = 获取可靠流池().lock().unwrap();
+        let 池 = get_reliable_stream_pool().lock().unwrap();
         池.get(&stream_handle).cloned()
     };
     let Some(流) = 流 else { return -1 };
@@ -2336,19 +2343,19 @@ pub extern "C" fn qi_llm_stream_v2_cancel(stream_handle: i64, reason: *const c_c
             .to_string()
     };
     流.已取消.store(true, Ordering::Release);
-    流.发送终止异步("cancelled", json!({"reason": 原因}), "cancelled");
+    流.send_terminal_async("cancelled", json!({"reason": 原因}), "cancelled");
     1
 }
 
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_v2_snapshot(stream_handle: i64) -> *mut c_char {
     let 流 = {
-        let 池 = 获取可靠流池().lock().unwrap();
+        let 池 = get_reliable_stream_pool().lock().unwrap();
         池.get(&stream_handle).cloned()
     };
     match 流 {
-        Some(v) => 转为C字符串指针(v.快照().to_string()),
-        None => 转为C字符串指针(json!({"version": 2, "state": "invalid"}).to_string()),
+        Some(v) => to_c_str_ptr(v.snapshot().to_string()),
+        None => to_c_str_ptr(json!({"version": 2, "state": "invalid"}).to_string()),
     }
 }
 
@@ -2356,20 +2363,22 @@ pub extern "C" fn qi_llm_stream_v2_snapshot(stream_handle: i64) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_v2_commit(stream_handle: i64, expected_revision: i64) -> i64 {
     let 流 = {
-        let 池 = 获取可靠流池().lock().unwrap();
+        let 池 = get_reliable_stream_pool().lock().unwrap();
         池.get(&stream_handle).cloned()
     };
     let Some(流) = 流 else { return -1 };
     let mut 元数据 = 流.元数据.lock().unwrap();
-    if !元数据.终止 || 元数据.状态 != "completed" || 元数据.决议 == 可靠流决议::已放弃
+    if !元数据.终止
+        || 元数据.状态 != "completed"
+        || 元数据.决议 == ReliableStreamResolution::已放弃
     {
         return -3;
     }
-    if 元数据.决议 == 可靠流决议::已提交 {
+    if 元数据.决议 == ReliableStreamResolution::已提交 {
         return -4;
     }
-    let 助手消息 = 可靠流::从元数据组装助手消息(&元数据);
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let 助手消息 = ReliableStream::assemble_assistant_msg_from_meta(&元数据);
+    let mut 会话池 = get_session_pool().lock().unwrap();
     let Some(会话) = 会话池.get_mut(&流.会话句柄) else {
         return -1;
     };
@@ -2380,11 +2389,11 @@ pub extern "C" fn qi_llm_stream_v2_commit(stream_handle: i64, expected_revision:
     会话.历史.push(助手消息);
     if let Some(用量) = 元数据.用量 {
         会话.最近用量 = 用量;
-        会话.预算记账();
+        会话.record_budget_usage();
     }
     会话.历史版本 += 1;
     let 新版本 = 会话.历史版本;
-    元数据.决议 = 可靠流决议::已提交;
+    元数据.决议 = ReliableStreamResolution::已提交;
     新版本
 }
 
@@ -2392,22 +2401,25 @@ pub extern "C" fn qi_llm_stream_v2_commit(stream_handle: i64, expected_revision:
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_v2_abort(stream_handle: i64) -> i64 {
     let 流 = {
-        let 池 = 获取可靠流池().lock().unwrap();
+        let 池 = get_reliable_stream_pool().lock().unwrap();
         池.get(&stream_handle).cloned()
     };
     let Some(流) = 流 else { return -1 };
     let mut 元数据 = 流.元数据.lock().unwrap();
-    if 元数据.决议 == 可靠流决议::已提交 {
+    if 元数据.决议 == ReliableStreamResolution::已提交 {
         return -2;
     }
-    元数据.决议 = 可靠流决议::已放弃;
+    元数据.决议 = ReliableStreamResolution::已放弃;
     1
 }
 
 /// 仅释放句柄；不提交历史。仍在运行的流会先取消。
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_v2_close(stream_handle: i64) -> i64 {
-    let 流 = 获取可靠流池().lock().unwrap().remove(&stream_handle);
+    let 流 = get_reliable_stream_pool()
+        .lock()
+        .unwrap()
+        .remove(&stream_handle);
     let Some(流) = 流 else { return -1 };
     let 终止 = 流.元数据.lock().unwrap().终止;
     if !终止 {
@@ -2418,7 +2430,7 @@ pub extern "C" fn qi_llm_stream_v2_close(stream_handle: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn qi_llm_history_revision(session_handle: i64) -> i64 {
-    获取会话池()
+    get_session_pool()
         .lock()
         .unwrap()
         .get(&session_handle)
@@ -2455,15 +2467,15 @@ pub extern "C" fn qi_llm_stream_chat(session_handle: i64, prompt: *const c_char)
         let 提示 = CStr::from_ptr(prompt).to_string_lossy().to_string();
 
         let 会话克隆 = {
-            let 会话池 = 获取会话池().lock().unwrap();
+            let 会话池 = get_session_pool().lock().unwrap();
             match 会话池.get(&session_handle) {
                 Some(会话) => 会话.clone(),
                 None => return -1,
             }
         };
 
-        let 请求体 = 会话克隆.构建请求体(&提示, true, false);
-        let 流 = match 打开流带磁带(&会话克隆, session_handle, 提示, 请求体, false, false)
+        let 请求体 = 会话克隆.build_request_body(&提示, true, false);
+        let 流 = match open_stream_with_tape(&会话克隆, session_handle, 提示, 请求体, false, false)
         {
             Ok(流) => 流,
             Err(错误) => {
@@ -2472,11 +2484,11 @@ pub extern "C" fn qi_llm_stream_chat(session_handle: i64, prompt: *const c_char)
             }
         };
 
-        let mut 计数器 = 获取流计数器().lock().unwrap();
+        let mut 计数器 = get_stream_counter().lock().unwrap();
         *计数器 += 1;
         let 流句柄 = *计数器;
 
-        let mut 流池 = 获取流池().lock().unwrap();
+        let mut 流池 = get_stream_pool().lock().unwrap();
         流池.insert(流句柄, 流);
 
         流句柄
@@ -2493,14 +2505,14 @@ pub extern "C" fn qi_llm_stream_chat_with_tools(session_handle: i64, prompt: *co
     unsafe {
         let 提示 = CStr::from_ptr(prompt).to_string_lossy().to_string();
         let 会话克隆 = {
-            let 会话池 = 获取会话池().lock().unwrap();
+            let 会话池 = get_session_pool().lock().unwrap();
             match 会话池.get(&session_handle) {
                 Some(会话) => 会话.clone(),
                 None => return -1,
             }
         };
-        let 请求体 = 会话克隆.构建请求体(&提示, true, true);
-        let 流 = match 打开流带磁带(&会话克隆, session_handle, 提示, 请求体, true, false)
+        let 请求体 = 会话克隆.build_request_body(&提示, true, true);
+        let 流 = match open_stream_with_tape(&会话克隆, session_handle, 提示, 请求体, true, false)
         {
             Ok(流) => 流,
             Err(错误) => {
@@ -2509,11 +2521,11 @@ pub extern "C" fn qi_llm_stream_chat_with_tools(session_handle: i64, prompt: *co
             }
         };
         let 流句柄 = {
-            let mut 计数器 = 获取流计数器().lock().unwrap();
+            let mut 计数器 = get_stream_counter().lock().unwrap();
             *计数器 += 1;
             *计数器
         };
-        let mut 流池 = 获取流池().lock().unwrap();
+        let mut 流池 = get_stream_pool().lock().unwrap();
         流池.insert(流句柄, 流);
         流句柄
     }
@@ -2523,28 +2535,29 @@ pub extern "C" fn qi_llm_stream_chat_with_tools(session_handle: i64, prompt: *co
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_continue_with_tools(session_handle: i64) -> i64 {
     let 会话克隆 = {
-        let 会话池 = 获取会话池().lock().unwrap();
+        let 会话池 = get_session_pool().lock().unwrap();
         match 会话池.get(&session_handle) {
             Some(会话) => 会话.clone(),
             None => return -1,
         }
     };
-    let mut 请求体 = 会话克隆.构建继续请求体(true);
+    let mut 请求体 = 会话克隆.build_continue_request_body(true);
     请求体["stream"] = json!(true);
-    let 流 = match 打开流带磁带(&会话克隆, session_handle, String::new(), 请求体, true, true)
-    {
-        Ok(流) => 流,
-        Err(错误) => {
-            eprintln!("流式续传失败: {}", 错误);
-            return -1;
-        }
-    };
+    let 流 =
+        match open_stream_with_tape(&会话克隆, session_handle, String::new(), 请求体, true, true)
+        {
+            Ok(流) => 流,
+            Err(错误) => {
+                eprintln!("流式续传失败: {}", 错误);
+                return -1;
+            }
+        };
     let 流句柄 = {
-        let mut 计数器 = 获取流计数器().lock().unwrap();
+        let mut 计数器 = get_stream_counter().lock().unwrap();
         *计数器 += 1;
         *计数器
     };
-    let mut 流池 = 获取流池().lock().unwrap();
+    let mut 流池 = get_stream_pool().lock().unwrap();
     流池.insert(流句柄, 流);
     流句柄
 }
@@ -2553,27 +2566,27 @@ pub extern "C" fn qi_llm_stream_continue_with_tools(session_handle: i64) -> i64 
 /// 须在该流读到底（读取流 返回空）后调用；可直接喂给 has_tool_call / get_tool_call_* 派发。
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_assistant_message(stream_handle: i64) -> *mut c_char {
-    let 流池 = 获取流池().lock().unwrap();
+    let 流池 = get_stream_pool().lock().unwrap();
     if let Some(流) = 流池.get(&stream_handle) {
-        return 转为C字符串指针(流.组装助手消息().to_string());
+        return to_c_str_ptr(流.assemble_assistant_msg().to_string());
     }
-    转为C字符串指针(String::new())
+    to_c_str_ptr(String::new())
 }
 
 /// 读取流式对话的下一个片段。结束时返回空字符串。
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_next(stream_handle: i64) -> *mut c_char {
-    let mut 流池 = 获取流池().lock().unwrap();
+    let mut 流池 = get_stream_pool().lock().unwrap();
 
     if let Some(流) = 流池.get_mut(&stream_handle) {
-        match 流.读取下个片段() {
-            Ok(Some(片段)) => return 转为C字符串指针(片段),
-            Ok(None) => return 转为C字符串指针(String::new()),
-            Err(错误) => return 转为C字符串指针(format!("流式读取失败: {}", 错误)),
+        match 流.read_next_chunk() {
+            Ok(Some(片段)) => return to_c_str_ptr(片段),
+            Ok(None) => return to_c_str_ptr(String::new()),
+            Err(错误) => return to_c_str_ptr(format!("流式读取失败: {}", 错误)),
         }
     }
 
-    转为C字符串指针("".to_string())
+    to_c_str_ptr("".to_string())
 }
 
 /// 关闭流式对话，并把已经收到的内容写入会话历史。
@@ -2581,13 +2594,13 @@ pub extern "C" fn qi_llm_stream_next(stream_handle: i64) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_close(stream_handle: i64) -> i64 {
     let 流 = {
-        let mut 流池 = 获取流池().lock().unwrap();
+        let mut 流池 = get_stream_pool().lock().unwrap();
         流池.remove(&stream_handle)
     };
 
     if let Some(流) = 流 {
-        流式磁带落盘(&流);
-        保存流历史(&流);
+        flush_stream_tape(&流);
+        save_stream_history(&流);
         return 1;
     }
 
@@ -2608,7 +2621,7 @@ pub extern "C" fn qi_llm_register_tool(
         return -1;
     }
 
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         unsafe {
             let 工具名 = CStr::from_ptr(tool_name).to_string_lossy().to_string();
@@ -2618,7 +2631,7 @@ pub extern "C" fn qi_llm_register_tool(
             let 参数文本 = CStr::from_ptr(parameters_json)
                 .to_string_lossy()
                 .to_string();
-            let 安全工具名 = 工具安全名称(&工具名);
+            let 安全工具名 = sanitize_tool_name(&工具名);
             let 参数结构 = serde_json::from_str::<Value>(&参数文本)
                 .unwrap_or_else(|_| json!({"type": "object", "properties": {}}));
 
@@ -2641,7 +2654,7 @@ pub extern "C" fn qi_llm_register_tool(
 /// 清空会话工具定义。
 #[no_mangle]
 pub extern "C" fn qi_llm_clear_tools(session_handle: i64) -> i64 {
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         会话.工具列表.clear();
         会话.工具名称映射.clear();
@@ -2657,14 +2670,14 @@ pub extern "C" fn qi_llm_chat_with_tools(
     prompt: *const c_char,
 ) -> *mut c_char {
     if prompt.is_null() {
-        return 转为C字符串指针("LLM调用失败: 提示为空".to_string());
+        return to_c_str_ptr("LLM调用失败: 提示为空".to_string());
     }
 
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         unsafe {
             let 提示 = CStr::from_ptr(prompt).to_string_lossy().to_string();
-            match 会话.调用工具API(&提示) {
+            match 会话.call_tools_api(&提示) {
                 Ok(消息) => {
                     会话.历史.push(json!({
                         "role": "user",
@@ -2672,44 +2685,41 @@ pub extern "C" fn qi_llm_chat_with_tools(
                     }));
                     会话.历史.push(消息.clone());
                     会话.历史版本 += 1;
-                    return 转为C字符串指针(消息.to_string());
+                    return to_c_str_ptr(消息.to_string());
                 }
-                Err(错误) => return 转为C字符串指针(format!("工具对话失败: {}", 错误)),
+                Err(错误) => return to_c_str_ptr(format!("工具对话失败: {}", 错误)),
             }
         }
     }
 
-    转为C字符串指针("LLM调用失败: 无效会话句柄".to_string())
+    to_c_str_ptr("LLM调用失败: 无效会话句柄".to_string())
 }
 
 /// 添加工具结果后继续模型推理，返回 assistant message JSON。
 #[no_mangle]
 pub extern "C" fn qi_llm_continue_with_tools(session_handle: i64) -> *mut c_char {
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
     if let Some(会话) = 会话池.get_mut(&session_handle) {
-        match 会话.继续工具API() {
+        match 会话.continue_tools_api() {
             Ok(消息) => {
                 会话.历史.push(消息.clone());
                 会话.历史版本 += 1;
-                return 转为C字符串指针(消息.to_string());
+                return to_c_str_ptr(消息.to_string());
             }
-            Err(错误) => return 转为C字符串指针(format!("继续工具对话失败: {}", 错误)),
+            Err(错误) => return to_c_str_ptr(format!("继续工具对话失败: {}", 错误)),
         }
     }
 
-    转为C字符串指针("LLM调用失败: 无效会话句柄".to_string())
+    to_c_str_ptr("LLM调用失败: 无效会话句柄".to_string())
 }
 
-fn 解析工具调用(assistant_message_json: *const c_char) -> Option<Value> {
-    解析工具调用按索引(assistant_message_json, 0)
+fn parse_tool_calls(assistant_message_json: *const c_char) -> Option<Value> {
+    parse_tool_call_at(assistant_message_json, 0)
 }
 
 /// 按 index 取 tool_calls[index]。支持 parallel tool_calls：模型一次返
 /// N 个工具调用时，harness 循环 0..N 各取一个 dispatch。
-fn 解析工具调用按索引(
-    assistant_message_json: *const c_char,
-    index: usize,
-) -> Option<Value> {
+fn parse_tool_call_at(assistant_message_json: *const c_char, index: usize) -> Option<Value> {
     if assistant_message_json.is_null() {
         return None;
     }
@@ -2753,7 +2763,7 @@ pub extern "C" fn qi_llm_get_tool_call_id_at(
     assistant_message_json: *const c_char,
     index: i64,
 ) -> *mut c_char {
-    let 调用 = match 解析工具调用按索引(assistant_message_json, index as usize) {
+    let 调用 = match parse_tool_call_at(assistant_message_json, index as usize) {
         Some(c) => c,
         None => return std::ptr::null_mut(),
     };
@@ -2762,7 +2772,7 @@ pub extern "C" fn qi_llm_get_tool_call_id_at(
         .and_then(|i| i.as_str())
         .unwrap_or("")
         .to_string();
-    转为C字符串指针(id)
+    to_c_str_ptr(id)
 }
 
 /// 按 index 取第 i 个工具调用的名称（中文化）
@@ -2772,7 +2782,7 @@ pub extern "C" fn qi_llm_get_tool_call_name_at(
     assistant_message_json: *const c_char,
     index: i64,
 ) -> *mut c_char {
-    let 调用 = match 解析工具调用按索引(assistant_message_json, index as usize) {
+    let 调用 = match parse_tool_call_at(assistant_message_json, index as usize) {
         Some(c) => c,
         None => return std::ptr::null_mut(),
     };
@@ -2782,13 +2792,13 @@ pub extern "C" fn qi_llm_get_tool_call_name_at(
         .and_then(|n| n.as_str())
         .unwrap_or("")
         .to_string();
-    let 会话池 = 获取会话池().lock().unwrap();
+    let 会话池 = get_session_pool().lock().unwrap();
     let 名称 = 会话池
         .get(&session_handle)
         .and_then(|s| s.工具名称映射.get(&安全名称))
         .cloned()
         .unwrap_or(安全名称);
-    转为C字符串指针(名称)
+    to_c_str_ptr(名称)
 }
 
 /// 按 index 取第 i 个工具调用的参数 JSON
@@ -2797,7 +2807,7 @@ pub extern "C" fn qi_llm_get_tool_call_arguments_at(
     assistant_message_json: *const c_char,
     index: i64,
 ) -> *mut c_char {
-    let 调用 = match 解析工具调用按索引(assistant_message_json, index as usize) {
+    let 调用 = match parse_tool_call_at(assistant_message_json, index as usize) {
         Some(c) => c,
         None => return std::ptr::null_mut(),
     };
@@ -2807,13 +2817,13 @@ pub extern "C" fn qi_llm_get_tool_call_arguments_at(
         Some(v) => v.to_string(),
         None => String::new(),
     };
-    转为C字符串指针(文本)
+    to_c_str_ptr(文本)
 }
 
 /// 判断 assistant message JSON 是否包含工具调用。
 #[no_mangle]
 pub extern "C" fn qi_llm_has_tool_call(assistant_message_json: *const c_char) -> i64 {
-    if 解析工具调用(assistant_message_json).is_some() {
+    if parse_tool_calls(assistant_message_json).is_some() {
         1
     } else {
         0
@@ -2823,7 +2833,7 @@ pub extern "C" fn qi_llm_has_tool_call(assistant_message_json: *const c_char) ->
 /// 获取第一个工具调用 ID。
 #[no_mangle]
 pub extern "C" fn qi_llm_get_tool_call_id(assistant_message_json: *const c_char) -> *mut c_char {
-    let 调用 = match 解析工具调用(assistant_message_json) {
+    let 调用 = match parse_tool_calls(assistant_message_json) {
         Some(调用) => 调用,
         None => return std::ptr::null_mut(),
     };
@@ -2834,7 +2844,7 @@ pub extern "C" fn qi_llm_get_tool_call_id(assistant_message_json: *const c_char)
         .unwrap_or("")
         .to_string();
 
-    转为C字符串指针(调用ID)
+    to_c_str_ptr(调用ID)
 }
 
 /// 获取第一个工具调用名称；返回 Qi 原始中文工具名。
@@ -2843,7 +2853,7 @@ pub extern "C" fn qi_llm_get_tool_call_name(
     session_handle: i64,
     assistant_message_json: *const c_char,
 ) -> *mut c_char {
-    let 调用 = match 解析工具调用(assistant_message_json) {
+    let 调用 = match parse_tool_calls(assistant_message_json) {
         Some(调用) => 调用,
         None => return std::ptr::null_mut(),
     };
@@ -2855,14 +2865,14 @@ pub extern "C" fn qi_llm_get_tool_call_name(
         .unwrap_or("")
         .to_string();
 
-    let 会话池 = 获取会话池().lock().unwrap();
+    let 会话池 = get_session_pool().lock().unwrap();
     let 名称 = 会话池
         .get(&session_handle)
         .and_then(|会话| 会话.工具名称映射.get(&安全名称))
         .cloned()
         .unwrap_or(安全名称);
 
-    转为C字符串指针(名称)
+    to_c_str_ptr(名称)
 }
 
 /// 获取第一个工具调用参数 JSON。
@@ -2870,7 +2880,7 @@ pub extern "C" fn qi_llm_get_tool_call_name(
 pub extern "C" fn qi_llm_get_tool_call_arguments(
     assistant_message_json: *const c_char,
 ) -> *mut c_char {
-    let 调用 = match 解析工具调用(assistant_message_json) {
+    let 调用 = match parse_tool_calls(assistant_message_json) {
         Some(调用) => 调用,
         None => return std::ptr::null_mut(),
     };
@@ -2883,7 +2893,7 @@ pub extern "C" fn qi_llm_get_tool_call_arguments(
         None => String::new(),
     };
 
-    转为C字符串指针(参数文本)
+    to_c_str_ptr(参数文本)
 }
 
 /// 添加工具执行结果到会话历史，供下一次工具对话继续推理。
@@ -2898,7 +2908,7 @@ pub extern "C" fn qi_llm_add_tool_result(
         return -1;
     }
 
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         unsafe {
             let 调用ID = CStr::from_ptr(tool_call_id).to_string_lossy().to_string();
@@ -2908,7 +2918,7 @@ pub extern "C" fn qi_llm_add_tool_result(
             } else {
                 CStr::from_ptr(tool_name).to_string_lossy().to_string()
             };
-            let 安全工具名 = 工具安全名称(&工具名);
+            let 安全工具名 = sanitize_tool_name(&工具名);
 
             let mut 工具消息 = json!({
                 "role": "tool",
@@ -2947,7 +2957,7 @@ pub extern "C" fn qi_llm_set_config(
         return -1;
     }
 
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
 
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         unsafe {
@@ -2973,7 +2983,7 @@ pub extern "C" fn qi_llm_set_config(
 /// 返回: 1 成功, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_llm_clear_history(session_handle: i64) -> i64 {
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
 
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         会话.历史.clear();
@@ -2992,7 +3002,7 @@ pub extern "C" fn qi_llm_clear_history(session_handle: i64) -> i64 {
 /// 返回: 历史记录数 (>=0 成功, <0 失败)
 #[no_mangle]
 pub extern "C" fn qi_llm_get_history_count(session_handle: i64) -> i64 {
-    let 会话池 = 获取会话池().lock().unwrap();
+    let 会话池 = get_session_pool().lock().unwrap();
 
     if let Some(会话) = 会话池.get(&session_handle) {
         return 会话.历史.len() as i64;
@@ -3010,7 +3020,7 @@ pub extern "C" fn qi_llm_get_history_count(session_handle: i64) -> i64 {
 /// 会话不存在返回空数组 "[]"。返回串需 qi_llm_free_string 释放。
 #[no_mangle]
 pub extern "C" fn qi_llm_get_history_json(session_handle: i64) -> *mut c_char {
-    let 会话池 = 获取会话池().lock().unwrap();
+    let 会话池 = get_session_pool().lock().unwrap();
     let 文本 = if let Some(会话) = 会话池.get(&session_handle) {
         Value::Array(会话.历史.clone()).to_string()
     } else {
@@ -3040,7 +3050,7 @@ pub extern "C" fn qi_llm_set_history_json(session_handle: i64, history_json: *co
         Value::Array(a) => a,
         _ => return -1,
     };
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         let 条数 = 新历史.len() as i64;
         会话.历史 = 新历史;
@@ -3056,7 +3066,7 @@ pub extern "C" fn qi_llm_set_history_json(session_handle: i64, history_json: *co
 /// 返回 1 成功 / -1 会话不存在。
 #[no_mangle]
 pub extern "C" fn qi_llm_set_budget(session_handle: i64, limit: i64) -> i64 {
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
     if let Some(会话) = 会话池.get_mut(&session_handle) {
         会话.预算上限 = limit.max(0);
         return 1;
@@ -3067,7 +3077,7 @@ pub extern "C" fn qi_llm_set_budget(session_handle: i64, limit: i64) -> i64 {
 /// 会话累计已用 token（预算记账值）。会话不存在 → 0。
 #[no_mangle]
 pub extern "C" fn qi_llm_budget_used(session_handle: i64) -> i64 {
-    let 会话池 = 获取会话池().lock().unwrap();
+    let 会话池 = get_session_pool().lock().unwrap();
     会话池.get(&session_handle).map(|s| s.累计用量).unwrap_or(0)
 }
 
@@ -3075,7 +3085,7 @@ pub extern "C" fn qi_llm_budget_used(session_handle: i64) -> i64 {
 /// 会话不存在或尚无请求 → 全 0。用于成本/预算统计（span 里记真实 tokens）。
 #[no_mangle]
 pub extern "C" fn qi_llm_last_usage(session_handle: i64) -> *mut c_char {
-    let 会话池 = 获取会话池().lock().unwrap();
+    let 会话池 = get_session_pool().lock().unwrap();
     let (p, c, t) = 会话池
         .get(&session_handle)
         .map(|s| s.最近用量)
@@ -3092,7 +3102,7 @@ pub extern "C" fn qi_llm_last_usage(session_handle: i64) -> *mut c_char {
 /// 返回: 1 成功, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_llm_close_session(session_handle: i64) -> i64 {
-    let mut 会话池 = 获取会话池().lock().unwrap();
+    let mut 会话池 = get_session_pool().lock().unwrap();
 
     if 会话池.remove(&session_handle).is_some() {
         return 1;
@@ -3136,7 +3146,7 @@ pub extern "C" fn qi_llm_chat_async(session_handle: i64, prompt: *const c_char) 
 
         // 获取会话的克隆
         let mut 会话克隆 = {
-            let 会话池 = 获取会话池().lock().unwrap();
+            let 会话池 = get_session_pool().lock().unwrap();
             match 会话池.get(&session_handle) {
                 Some(会话) => 会话.clone(),
                 None => return std::ptr::null_mut(),
@@ -3159,11 +3169,11 @@ pub extern "C" fn qi_llm_chat_async(session_handle: i64, prompt: *const c_char) 
 
         // 在后台线程中执行 HTTP 请求
         thread::spawn(move || {
-            match 会话克隆.调用API(&提示) {
+            match 会话克隆.call_api(&提示) {
                 Ok(响应) => {
                     // 更新会话历史
                     {
-                        let mut 会话池 = 获取会话池().lock().unwrap();
+                        let mut 会话池 = get_session_pool().lock().unwrap();
                         if let Some(会话) = 会话池.get_mut(&session_handle) {
                             会话.历史.push(json!({
                                 "role": "user",
@@ -3214,7 +3224,7 @@ pub extern "C" fn qi_llm_chat_async(session_handle: i64, prompt: *const c_char) 
 /// 给个空对象让它按「字段都取不到」走，比多一条字符串分支干净）。
 #[no_mangle]
 pub extern "C" fn qi_llm_session_view(session_handle: i64) -> *mut c_char {
-    let pool = 获取会话池().lock().unwrap();
+    let pool = get_session_pool().lock().unwrap();
     let Some(session) = pool.get(&session_handle) else {
         return crate::stdlib::qi_str::rc_cstr_from_string("{}".to_string());
     };
@@ -3281,7 +3291,7 @@ pub extern "C" fn qi_llm_exchange(
         Err(e) => return fail(format!("请求体不是合法 JSON: {}", e)),
     };
 
-    let pool = 获取会话池().lock().unwrap();
+    let pool = get_session_pool().lock().unwrap();
     let Some(session) = pool.get(&session_handle) else {
         return fail("无效会话句柄".to_string());
     };
@@ -3289,14 +3299,14 @@ pub extern "C" fn qi_llm_exchange(
     let outcome = match purpose.as_str() {
         // 嵌入不过预算闸也不合 extra_body —— 跟原 嵌入 的语义逐条一致
         // （请求体就是 {"model","input"}，只读会话）。
-        "embed" => session.嵌入请求响应(req_body),
-        "chat" => match session.预算检查() {
+        "embed" => session.embed_request_response(req_body),
+        "chat" => match session.check_budget() {
             Err(e) => Err(e),
             // extra_body 不在这里合 —— 合并**位置**会影响键序，而位置只有 qi
             // 那边知道：单轮对话是「合完就发」，多候选却是「合完再加 n」。
             // 在这儿统一合的话，多候选就变成「加 n 再合」，extra_body 带一个
             // 新键时键序就跟原实现不同了。qi 侧调 合并额外参数 自己挑时机。
-            Ok(()) => session.请求响应(req_body),
+            Ok(()) => session.request_response(req_body),
         },
         other => Err(format!("未知用途「{}」（只认 chat / embed）", other)),
     };
@@ -3337,13 +3347,13 @@ pub extern "C" fn qi_llm_stream_open(session_handle: i64, request_json: *const c
         return -1;
     };
     let session = {
-        let pool = 获取会话池().lock().unwrap();
+        let pool = get_session_pool().lock().unwrap();
         match pool.get(&session_handle) {
             Some(s) => s.clone(),
             None => return -2,
         }
     };
-    match session.发送请求体(req_body) {
+    match session.send_request_body(req_body) {
         Ok(resp) => crate::io::http_stream_ffi::register_response(resp),
         Err(e) => {
             eprintln!("[qi-llm] 流式请求失败: {}", e);
@@ -3359,9 +3369,9 @@ pub extern "C" fn qi_llm_stream_open(session_handle: i64, request_json: *const c
 /// 注入的是假 URL/KEY，真联网只会得到一个看不懂的网络错误）。
 #[no_mangle]
 pub extern "C" fn qi_llm_stream_tape_get(request_json: *const c_char) -> *mut c_char {
-    let replaying = 环境开(&["QI_LLM_REPLAY"]);
-    let caching = 环境开(&["QI_LLM_CACHE"]);
-    let recording = 环境开(&["QI_LLM_RECORD"]);
+    let replaying = env_flag_enabled(&["QI_LLM_REPLAY"]);
+    let caching = env_flag_enabled(&["QI_LLM_CACHE"]);
+    let recording = env_flag_enabled(&["QI_LLM_RECORD"]);
     let mut out = json!({
         "命中": 0,
         "回放": if replaying { 1 } else { 0 },
@@ -3376,11 +3386,11 @@ pub extern "C" fn qi_llm_stream_tape_get(request_json: *const c_char) -> *mut c_
     let Ok(req_body) = serde_json::from_str::<Value>(&req_text) else {
         return crate::stdlib::qi_str::rc_cstr_from_string(out.to_string());
     };
-    let key = 流式磁带键(&req_body);
+    let key = stream_tape_key(&req_body);
     out["键"] = json!(key);
     if replaying || caching {
-        if let Some(val) = 磁带::取兼容(&req_body, "stream:") {
-            let (chunks, _tools) = 解析流式磁带值(&val);
+        if let Some(val) = 磁带::get_compat(&req_body, "stream:") {
+            let (chunks, _tools) = parse_stream_tape_val(&val);
             out["命中"] = json!(1);
             out["块"] = json!(chunks);
             // 工具流的磁带值是 {"chunks":[…],"tool_calls":[…]}；tool_calls 原样
@@ -3440,7 +3450,7 @@ pub extern "C" fn qi_llm_stream_tape_put(
         Ok(Value::Array(_)) => json!({ "chunks": chunks }),
         _ => chunks,
     };
-    磁带::存(&流式磁带键(&req_body), &val);
+    磁带::put(&stream_tape_key(&req_body), &val);
     1
 }
 
@@ -3470,11 +3480,11 @@ pub extern "C" fn qi_llm_merge_extra(
     let Ok(mut req_body) = serde_json::from_str::<Value>(&original) else {
         return crate::stdlib::qi_str::rc_cstr_from_string(original);
     };
-    let pool = 获取会话池().lock().unwrap();
+    let pool = get_session_pool().lock().unwrap();
     let Some(session) = pool.get(&session_handle) else {
         return crate::stdlib::qi_str::rc_cstr_from_string(original);
     };
-    session.注入额外参数(&mut req_body);
+    session.inject_extra_params(&mut req_body);
     crate::stdlib::qi_str::rc_cstr_from_string(req_body.to_string())
 }
 
@@ -3511,7 +3521,7 @@ pub extern "C" fn qi_llm_commit(
     let user_msg = parse_msg(user_msg_json);
     let assistant_msg = parse_msg(assistant_msg_json);
 
-    let mut pool = 获取会话池().lock().unwrap();
+    let mut pool = get_session_pool().lock().unwrap();
     let Some(session) = pool.get_mut(&session_handle) else {
         return 0;
     };
@@ -3557,7 +3567,7 @@ pub extern "C" fn qi_llm_record_cache(
     if cache_read < 0 || cache_write < 0 {
         return 0;
     }
-    let mut pool = 获取会话池().lock().unwrap();
+    let mut pool = get_session_pool().lock().unwrap();
     let Some(session) = pool.get_mut(&session_handle) else {
         return 0;
     };
@@ -3576,7 +3586,7 @@ pub extern "C" fn qi_llm_record_cache(
 /// read/write 是**最近一次**请求的，_total 是会话累计。会话不存在 → 全 0。
 #[no_mangle]
 pub extern "C" fn qi_llm_cache_usage(session_handle: i64) -> *mut c_char {
-    let pool = 获取会话池().lock().unwrap();
+    let pool = get_session_pool().lock().unwrap();
     let (r, w, rt, wt) = pool
         .get(&session_handle)
         .map(|s| {
@@ -3604,7 +3614,7 @@ pub extern "C" fn qi_llm_cache_usage(session_handle: i64) -> *mut c_char {
 /// 分母为 0（没请求过 / 会话不存在）返回 0。
 #[no_mangle]
 pub extern "C" fn qi_llm_cache_hit_rate(session_handle: i64) -> i64 {
-    let pool = 获取会话池().lock().unwrap();
+    let pool = get_session_pool().lock().unwrap();
     let Some(session) = pool.get(&session_handle) else {
         return 0;
     };
@@ -3628,7 +3638,7 @@ pub extern "C" fn qi_llm_cache_hit_rate(session_handle: i64) -> i64 {
 // 测试可断言、CI 可跑、离线免费。零语法改动，全靠环境变量开关（见 请求响应）。
 
 /// 环境变量任一为 "1"/"true"/"yes"（大小写不敏感）则视为开。
-fn 环境开(名单: &[&str]) -> bool {
+fn env_flag_enabled(名单: &[&str]) -> bool {
     名单.iter().any(|k| {
         std::env::var(k)
             .map(|v| {
@@ -3646,16 +3656,16 @@ mod 磁带 {
     use std::hash::{Hash, Hasher};
     use std::sync::OnceLock;
 
-    static 磁带内容: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
+    static TAPE_STORE: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
 
-    fn 路径() -> String {
+    fn tape_path() -> String {
         std::env::var("QI_LLM_TAPE").unwrap_or_else(|_| "llm_tape.json".to_string())
     }
 
     /// 首次访问时从磁带文件加载到内存（文件不存在 → 空表）。
-    fn 内容() -> &'static Mutex<HashMap<String, Value>> {
-        磁带内容.get_or_init(|| {
-            let map = std::fs::read_to_string(路径())
+    fn tape_store() -> &'static Mutex<HashMap<String, Value>> {
+        TAPE_STORE.get_or_init(|| {
+            let map = std::fs::read_to_string(tape_path())
                 .ok()
                 .and_then(|s| serde_json::from_str::<HashMap<String, Value>>(&s).ok())
                 .unwrap_or_default();
@@ -3666,18 +3676,18 @@ mod 磁带 {
     /// 递归按键名排序，让「同样的内容」只有一种序列化文本。
     ///
     /// 数组**不排序** —— JSON 数组里顺序有语义（messages 就是对话顺序）。
-    fn 排序键(v: &Value) -> Value {
+    fn sort_json_keys(v: &Value) -> Value {
         match v {
             Value::Object(m) => {
                 let mut 项: Vec<(&String, &Value)> = m.iter().collect();
                 项.sort_by(|a, b| a.0.cmp(b.0));
                 let mut 出 = serde_json::Map::new();
                 for (k, val) in 项 {
-                    出.insert(k.clone(), 排序键(val));
+                    出.insert(k.clone(), sort_json_keys(val));
                 }
                 Value::Object(出)
             }
-            Value::Array(a) => Value::Array(a.iter().map(排序键).collect()),
+            Value::Array(a) => Value::Array(a.iter().map(sort_json_keys).collect()),
             其他 => 其他.clone(),
         }
     }
@@ -3690,12 +3700,12 @@ mod 磁带 {
     /// IndexMap，键序 = 插入序。于是「构造请求体时字段的插入顺序」直接进了
     /// 哈希 —— 内容一模一样的请求，只要哪天代码里换了两行字段的先后，磁带
     /// 就整体 miss。这个雷埋在 llm_ffi 每一次改请求形状的路上。
-    pub fn 请求键(请求体: &Value) -> String {
+    pub fn request_key(请求体: &Value) -> String {
         let mut v = 请求体.clone();
         if let Value::Object(ref mut m) = v {
             m.remove("stream");
         }
-        哈希(&serde_json::to_string(&排序键(&v)).unwrap_or_default())
+        hash_str(&serde_json::to_string(&sort_json_keys(&v)).unwrap_or_default())
     }
 
     /// 2.0 之前的键：不排序，直接按插入序序列化。
@@ -3704,36 +3714,36 @@ mod 磁带 {
     /// 挂载 课堂磁带.json 回放（105 条），换键等于当场判分全挂。所以读的时候
     /// 先查新键、再回退旧键，写只写新键：老磁带照常命中，新录的从此与字段
     /// 顺序无关。等老磁带重录完，这个函数和回退分支一起删。
-    pub fn 旧请求键(请求体: &Value) -> String {
+    pub fn legacy_request_key(请求体: &Value) -> String {
         let mut v = 请求体.clone();
         if let Value::Object(ref mut m) = v {
             m.remove("stream");
         }
-        哈希(&serde_json::to_string(&v).unwrap_or_default())
+        hash_str(&serde_json::to_string(&v).unwrap_or_default())
     }
 
-    fn 哈希(s: &str) -> String {
+    fn hash_str(s: &str) -> String {
         let mut h = DefaultHasher::new();
         s.hash(&mut h);
         format!("{:016x}", h.finish())
     }
 
     /// 按请求体取磁带：先新键，miss 再回退旧键。`前缀` 给流式用（"stream:"）。
-    pub fn 取兼容(请求体: &Value, 前缀: &str) -> Option<Value> {
-        取(&format!("{}{}", 前缀, 请求键(请求体)))
-            .or_else(|| 取(&format!("{}{}", 前缀, 旧请求键(请求体))))
+    pub fn get_compat(请求体: &Value, 前缀: &str) -> Option<Value> {
+        get(&format!("{}{}", 前缀, request_key(请求体)))
+            .or_else(|| get(&format!("{}{}", 前缀, legacy_request_key(请求体))))
     }
 
-    pub fn 取(键: &str) -> Option<Value> {
-        内容().lock().unwrap().get(键).cloned()
+    pub fn get(键: &str) -> Option<Value> {
+        tape_store().lock().unwrap().get(键).cloned()
     }
 
     /// 存入内存并即时落盘（测试量级下整写没问题；漂亮打印方便人读 diff）。
-    pub fn 存(键: &str, 响应体: &Value) {
-        let mut m = 内容().lock().unwrap();
+    pub fn put(键: &str, 响应体: &Value) {
+        let mut m = tape_store().lock().unwrap();
         m.insert(键.to_string(), 响应体.clone());
         if let Ok(s) = serde_json::to_string_pretty(&*m) {
-            let _ = std::fs::write(路径(), s);
+            let _ = std::fs::write(tape_path(), s);
         }
     }
 }
@@ -3748,7 +3758,7 @@ mod 磁带键测试 {
     /// 这正是旧键做不到的事：qi-runtime 开着 serde_json 的 preserve_order，
     /// Map 是 IndexMap，插入序直接进哈希。改一行字段先后就让整盘磁带 miss。
     #[test]
-    fn 字段顺序不影响新键() {
+    fn test_field_order_independent_key() {
         let mut 甲 = serde_json::Map::new();
         甲.insert("model".into(), json!("m"));
         甲.insert("messages".into(), json!([{"role":"user","content":"hi"}]));
@@ -3761,10 +3771,14 @@ mod 磁带键测试 {
 
         let 甲 = serde_json::Value::Object(甲);
         let 乙 = serde_json::Value::Object(乙);
-        assert_eq!(磁带::请求键(&甲), 磁带::请求键(&乙), "新键该与字段顺序无关");
+        assert_eq!(
+            磁带::request_key(&甲),
+            磁带::request_key(&乙),
+            "新键该与字段顺序无关"
+        );
         assert_ne!(
-            磁带::旧请求键(&甲),
-            磁带::旧请求键(&乙),
+            磁带::legacy_request_key(&甲),
+            磁带::legacy_request_key(&乙),
             "旧键本来就受插入序影响；这条断言坏了说明 preserve_order 被关了，\
              那回退分支就没必要留了"
         );
@@ -3772,7 +3786,7 @@ mod 磁带键测试 {
 
     /// 嵌套对象里的键序同样不能影响结果。
     #[test]
-    fn 嵌套对象也排序() {
+    fn test_nested_obj_sorted() {
         let 甲 = json!({"a": {"x": 1, "y": 2}, "b": [{"p": 1, "q": 2}]});
         let mut 内 = serde_json::Map::new();
         内.insert("y".into(), json!(2));
@@ -3787,28 +3801,28 @@ mod 磁带键测试 {
         );
         乙.insert("a".into(), serde_json::Value::Object(内));
         assert_eq!(
-            磁带::请求键(&甲),
-            磁带::请求键(&serde_json::Value::Object(乙))
+            磁带::request_key(&甲),
+            磁带::request_key(&serde_json::Value::Object(乙))
         );
     }
 
     /// **数组顺序必须仍然影响键** —— messages 是对话顺序，调换了就是另一个请求。
     #[test]
-    fn 数组顺序仍然算数() {
+    fn test_array_order_matters() {
         let 甲 =
             json!({"messages": [{"role":"user","content":"1"}, {"role":"user","content":"2"}]});
         let 乙 =
             json!({"messages": [{"role":"user","content":"2"}, {"role":"user","content":"1"}]});
-        assert_ne!(磁带::请求键(&甲), 磁带::请求键(&乙));
+        assert_ne!(磁带::request_key(&甲), 磁带::request_key(&乙));
     }
 
     /// stream 字段照旧不进键。
     #[test]
-    fn stream字段不进键() {
+    fn test_stream_field_excluded_from_key() {
         let 甲 = json!({"model": "m", "stream": true});
         let 乙 = json!({"model": "m"});
-        assert_eq!(磁带::请求键(&甲), 磁带::请求键(&乙));
-        assert_eq!(磁带::旧请求键(&甲), 磁带::旧请求键(&乙));
+        assert_eq!(磁带::request_key(&甲), 磁带::request_key(&乙));
+        assert_eq!(磁带::legacy_request_key(&甲), 磁带::legacy_request_key(&乙));
     }
 }
 
@@ -3825,8 +3839,8 @@ mod tests {
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
-    fn 建会话(提供商: &str) -> LLM会话 {
-        let mut 会话 = LLM会话::创建(
+    fn make_test_session(提供商: &str) -> LlmSession {
+        let mut 会话 = LlmSession::new(
             "https://example.com".to_string(),
             "test-model".to_string(),
             Some("test-key".to_string()),
@@ -3835,7 +3849,7 @@ mod tests {
         会话
     }
 
-    fn 注册测试工具(会话: &mut LLM会话) {
+    fn register_test_tool(会话: &mut LlmSession) {
         会话.工具列表.push(json!({
             "type": "function",
             "function": {
@@ -3846,7 +3860,7 @@ mod tests {
         }));
     }
 
-    fn 启动SSE服务(
+    fn start_sse_server(
         响应体: &'static str, 请求数: usize, 响应前等待: Duration
     ) -> String {
         let 监听 = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3873,14 +3887,14 @@ mod tests {
 
     /// QI_LLM_REPLAY 等磁带开关是进程级环境变量，并行测试间会互相污染：
     /// 设/删开关的测试 与 真打 mock 网络的测试 必须共持这把锁串行化。
-    fn 环境锁() -> &'static Mutex<()> {
-        static 锁: OnceLock<Mutex<()>> = OnceLock::new();
-        锁.get_or_init(|| Mutex::new(()))
+    fn env_lock() -> &'static Mutex<()> {
+        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        ENV_LOCK.get_or_init(|| Mutex::new(()))
     }
 
     /// 非流式 JSON mock：一次性 HTTP 服务，回 application/json 响应体，
     /// 并把收到的请求体 JSON 发回给测试断言（如 "n" 字段）。
-    fn 启动JSON服务(响应体: String) -> (String, std::sync::mpsc::Receiver<Value>) {
+    fn start_json_server(响应体: String) -> (String, std::sync::mpsc::Receiver<Value>) {
         let 监听 = TcpListener::bind("127.0.0.1:0").unwrap();
         let 地址 = 监听.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3902,7 +3916,7 @@ mod tests {
         (format!("http://{}", 地址), rx)
     }
 
-    fn 启动悬挂SSE服务() -> String {
+    fn start_hanging_sse_server() -> String {
         let 监听 = TcpListener::bind("127.0.0.1:0").unwrap();
         let 地址 = 监听.local_addr().unwrap();
         thread::spawn(move || {
@@ -3918,18 +3932,18 @@ mod tests {
         format!("http://{}", 地址)
     }
 
-    fn 创建测试会话(端点: &str) -> i64 {
+    fn create_test_session(端点: &str) -> i64 {
         let endpoint = CString::new(端点).unwrap();
         let model = CString::new("test-model").unwrap();
         qi_llm_create_session(endpoint.as_ptr(), model.as_ptr(), std::ptr::null())
     }
 
-    fn 打开V2流(会话: i64, 请求: Value) -> i64 {
+    fn open_v2_stream(会话: i64, 请求: Value) -> i64 {
         let 请求 = CString::new(请求.to_string()).unwrap();
         qi_llm_stream_v2_open(会话, 请求.as_ptr())
     }
 
-    fn 取C字符串(指针: *mut c_char) -> String {
+    fn take_c_string(指针: *mut c_char) -> String {
         assert!(!指针.is_null());
         let 文本 = unsafe { CStr::from_ptr(指针) }
             .to_string_lossy()
@@ -3938,10 +3952,10 @@ mod tests {
         文本
     }
 
-    fn 读到终止(流: i64) -> Vec<Value> {
+    fn read_until_terminal(流: i64) -> Vec<Value> {
         let mut 事件 = Vec::new();
         loop {
-            let 文本 = 取C字符串(qi_llm_stream_v2_next_event(流));
+            let 文本 = take_c_string(qi_llm_stream_v2_next_event(流));
             if 文本.is_empty() {
                 break;
             }
@@ -3958,7 +3972,7 @@ mod tests {
         事件
     }
 
-    fn 成功SSE() -> &'static str {
+    fn ok_sse_payload() -> &'static str {
         concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -3968,12 +3982,12 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_成功_用量_显式提交() {
-        let 端点 = 启动SSE服务(成功SSE(), 1, Duration::ZERO);
-        let 会话 = 创建测试会话(&端点);
-        let 流 = 打开V2流(会话, json!({"prompt": "hi"}));
+    fn test_stream_v2_ok_usage_commit() {
+        let 端点 = start_sse_server(ok_sse_payload(), 1, Duration::ZERO);
+        let 会话 = create_test_session(&端点);
+        let 流 = open_v2_stream(会话, json!({"prompt": "hi"}));
         assert!(流 > 0);
-        let 事件 = 读到终止(流);
+        let 事件 = read_until_terminal(流);
         let 类型: Vec<_> = 事件.iter().map(|v| v["type"].as_str().unwrap()).collect();
         assert_eq!(
             类型,
@@ -3998,23 +4012,23 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_句柄不可枚举且关闭后不会复用() {
+    fn test_stream_v2_handle_non_enumerable() {
         let 监听 = TcpListener::bind("127.0.0.1:0").unwrap();
         let 端点 = format!("http://{}", 监听.local_addr().unwrap());
         drop(监听);
-        let 会话 = 创建测试会话(&端点);
+        let 会话 = create_test_session(&端点);
         let mut 句柄列表 = Vec::new();
 
         for i in 0..8 {
-            let 句柄 = 打开V2流(会话, json!({"prompt": format!("request-{i}")}));
+            let 句柄 = open_v2_stream(会话, json!({"prompt": format!("request-{i}")}));
             assert!(句柄 > 0);
             assert!(!句柄列表.contains(&句柄), "关闭后的句柄不得复用");
             句柄列表.push(句柄);
             assert_eq!(qi_llm_stream_v2_close(句柄), 1);
             assert_eq!(qi_llm_stream_v2_close(句柄), -1, "旧句柄必须保持失效");
-            let 快照: Value =
-                serde_json::from_str(&取C字符串(qi_llm_stream_v2_snapshot(句柄))).unwrap();
-            assert_eq!(快照["state"], json!("invalid"));
+            let snapshot: Value =
+                serde_json::from_str(&take_c_string(qi_llm_stream_v2_snapshot(句柄))).unwrap();
+            assert_eq!(snapshot["state"], json!("invalid"));
         }
 
         assert!(
@@ -4025,22 +4039,22 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_max_tokens传播且非法值不发请求() {
+    fn test_stream_v2_max_tokens_prop() {
         let 监听 = TcpListener::bind("127.0.0.1:0").unwrap();
         let 地址 = 监听.local_addr().unwrap();
         监听.set_nonblocking(true).unwrap();
-        let 会话 = 创建测试会话(&format!("http://{}", 地址));
+        let 会话 = create_test_session(&format!("http://{}", 地址));
 
         assert_eq!(
-            打开V2流(会话, json!({"prompt": "zero", "max_tokens": 0})),
+            open_v2_stream(会话, json!({"prompt": "zero", "max_tokens": 0})),
             -1
         );
         assert_eq!(
-            打开V2流(会话, json!({"prompt": "negative", "max_tokens": -1})),
+            open_v2_stream(会话, json!({"prompt": "negative", "max_tokens": -1})),
             -1
         );
         assert_eq!(
-            打开V2流(
+            open_v2_stream(
                 会话,
                 json!({"prompt": "too-large", "max_tokens": i32::MAX as i64 + 1})
             ),
@@ -4059,33 +4073,33 @@ mod tests {
             let 请求体 = 请求.split("\r\n\r\n").nth(1).unwrap_or("");
             tx.send(serde_json::from_str::<Value>(请求体).unwrap())
                 .unwrap();
-            let 响应体 = 成功SSE();
+            let 响应体 = ok_sse_payload();
             let 响应 = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 响应体.len(), 响应体
             );
             连接.write_all(响应.as_bytes()).unwrap();
         });
-        let 流 = 打开V2流(会话, json!({"prompt": "bounded", "max_tokens": 7}));
+        let 流 = open_v2_stream(会话, json!({"prompt": "bounded", "max_tokens": 7}));
         assert!(流 > 0);
         let 请求体 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(请求体["max_tokens"], json!(7));
-        读到终止(流);
+        read_until_terminal(流);
         qi_llm_stream_v2_close(流);
         qi_llm_close_session(会话);
     }
 
     #[test]
-    fn stream_v2_工具增量被规范化并提交() {
+    fn test_stream_v2_tool_deltas_normalized() {
         let 体 = concat!(
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\"}}]},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Paris\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n"
         );
-        let 端点 = 启动SSE服务(体, 1, Duration::ZERO);
-        let 会话 = 创建测试会话(&端点);
-        let 流 = 打开V2流(会话, json!({"prompt": "weather", "tools": true}));
-        let 事件 = 读到终止(流);
+        let 端点 = start_sse_server(体, 1, Duration::ZERO);
+        let 会话 = create_test_session(&端点);
+        let 流 = open_v2_stream(会话, json!({"prompt": "weather", "tools": true}));
+        let 事件 = read_until_terminal(流);
         let 工具事件: Vec<_> = 事件
             .iter()
             .filter(|v| v["type"] == json!("tool_call.delta"))
@@ -4093,7 +4107,8 @@ mod tests {
         assert_eq!(工具事件.len(), 2);
         assert_eq!(工具事件[0]["payload"]["id"], json!("call_1"));
         assert_eq!(qi_llm_stream_v2_commit(流, 0), 1);
-        let 历史: Value = serde_json::from_str(&取C字符串(qi_llm_get_history_json(会话))).unwrap();
+        let 历史: Value =
+            serde_json::from_str(&take_c_string(qi_llm_get_history_json(会话))).unwrap();
         assert_eq!(
             历史[1]["tool_calls"][0]["function"]["name"],
             json!("weather")
@@ -4107,12 +4122,12 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_EOF前无DONE是错误() {
+    fn test_stream_v2_eof_without_done_errors() {
         let 体 = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
-        let 端点 = 启动SSE服务(体, 1, Duration::ZERO);
-        let 会话 = 创建测试会话(&端点);
-        let 流 = 打开V2流(会话, json!({"prompt": "hi"}));
-        let 事件 = 读到终止(流);
+        let 端点 = start_sse_server(体, 1, Duration::ZERO);
+        let 会话 = create_test_session(&端点);
+        let 流 = open_v2_stream(会话, json!({"prompt": "hi"}));
+        let 事件 = read_until_terminal(流);
         let 最后 = 事件.last().unwrap();
         assert_eq!(最后["type"], json!("error"));
         assert_eq!(最后["payload"]["code"], json!("unexpected_eof"));
@@ -4123,16 +4138,16 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_取消会唤醒阻塞读取() {
-        let 端点 = 启动悬挂SSE服务();
-        let 会话 = 创建测试会话(&端点);
-        let 流 = 打开V2流(会话, json!({"prompt": "wait"}));
+    fn test_stream_v2_cancel_wakes_read() {
+        let 端点 = start_hanging_sse_server();
+        let 会话 = create_test_session(&端点);
+        let 流 = open_v2_stream(会话, json!({"prompt": "wait"}));
         let 首事件: Value =
-            serde_json::from_str(&取C字符串(qi_llm_stream_v2_next_event(流))).unwrap();
+            serde_json::from_str(&take_c_string(qi_llm_stream_v2_next_event(流))).unwrap();
         assert_eq!(首事件["type"], json!("response.started"));
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let 文本 = 取C字符串(qi_llm_stream_v2_next_event(流));
+            let 文本 = take_c_string(qi_llm_stream_v2_next_event(流));
             tx.send(文本).unwrap();
         });
         thread::sleep(Duration::from_millis(50));
@@ -4147,20 +4162,22 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_定时读取在首事件前唤醒且流可继续取消() {
-        let 端点 = 启动SSE服务(成功SSE(), 1, Duration::from_millis(250));
-        let 会话 = 创建测试会话(&端点);
-        let 流 = 打开V2流(会话, json!({"prompt": "wait"}));
+    fn test_stream_v2_timed_read_then_cancel() {
+        let 端点 = start_sse_server(ok_sse_payload(), 1, Duration::from_millis(250));
+        let 会话 = create_test_session(&端点);
+        let 流 = open_v2_stream(会话, json!({"prompt": "wait"}));
         let 开始 = Instant::now();
         let 超时: Value =
-            serde_json::from_str(&取C字符串(qi_llm_stream_v2_next_event_timeout(流, 40))).unwrap();
+            serde_json::from_str(&take_c_string(qi_llm_stream_v2_next_event_timeout(流, 40)))
+                .unwrap();
         assert_eq!(超时["type"], json!("poll.timeout"));
         assert!(开始.elapsed() < Duration::from_millis(200));
 
         let 原因 = CString::new("deadline").unwrap();
         assert_eq!(qi_llm_stream_v2_cancel(流, 原因.as_ptr()), 1);
         let 终止: Value =
-            serde_json::from_str(&取C字符串(qi_llm_stream_v2_next_event_timeout(流, 500))).unwrap();
+            serde_json::from_str(&take_c_string(qi_llm_stream_v2_next_event_timeout(流, 500)))
+                .unwrap();
         assert_eq!(终止["type"], json!("cancelled"));
         assert_eq!(终止["payload"]["reason"], json!("deadline"));
         assert_eq!(qi_llm_stream_v2_commit(流, 0), -3);
@@ -4169,15 +4186,15 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_请求超时产生error终止() {
-        let 端点 = 启动SSE服务(成功SSE(), 1, Duration::from_secs(2));
-        let 会话 = 创建测试会话(&端点);
+    fn test_stream_v2_timeout_produces_error() {
+        let 端点 = start_sse_server(ok_sse_payload(), 1, Duration::from_secs(2));
+        let 会话 = create_test_session(&端点);
         let 键 = CString::new("timeout_secs").unwrap();
         let 值 = CString::new("1").unwrap();
         assert_eq!(qi_llm_set_config(会话, 键.as_ptr(), 值.as_ptr()), 1);
         let 开始 = Instant::now();
-        let 流 = 打开V2流(会话, json!({"prompt": "timeout"}));
-        let 事件 = 读到终止(流);
+        let 流 = open_v2_stream(会话, json!({"prompt": "timeout"}));
+        let 事件 = read_until_terminal(流);
         assert_eq!(事件.last().unwrap()["type"], json!("error"));
         assert!(开始.elapsed() < Duration::from_secs(2));
         qi_llm_stream_v2_close(流);
@@ -4185,18 +4202,18 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_abort与历史版本冲突() {
-        let 端点 = 启动SSE服务(成功SSE(), 2, Duration::ZERO);
-        let 会话 = 创建测试会话(&端点);
+    fn test_stream_v2_abort_version_conflict() {
+        let 端点 = start_sse_server(ok_sse_payload(), 2, Duration::ZERO);
+        let 会话 = create_test_session(&端点);
 
-        let 放弃流 = 打开V2流(会话, json!({"prompt": "abort"}));
-        读到终止(放弃流);
+        let 放弃流 = open_v2_stream(会话, json!({"prompt": "abort"}));
+        read_until_terminal(放弃流);
         assert_eq!(qi_llm_stream_v2_abort(放弃流), 1);
         assert_eq!(qi_llm_stream_v2_commit(放弃流, 0), -3);
         assert_eq!(qi_llm_get_history_count(会话), 0);
 
-        let 冲突流 = 打开V2流(会话, json!({"prompt": "conflict"}));
-        读到终止(冲突流);
+        let 冲突流 = open_v2_stream(会话, json!({"prompt": "conflict"}));
+        read_until_terminal(冲突流);
         assert_eq!(qi_llm_clear_history(会话), 1);
         assert_eq!(qi_llm_history_revision(会话), 1);
         assert_eq!(qi_llm_stream_v2_commit(冲突流, 0), -2);
@@ -4208,18 +4225,18 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_commit与abort并发时只有一个决议生效() {
+    fn test_stream_v2_commit_abort_race() {
         for _ in 0..64 {
-            let 会话 = 创建测试会话("http://127.0.0.1:43510");
-            let 流 = 可靠流::新建(会话, 0, vec![json!({"role": "user", "content": "race"})]);
+            let 会话 = create_test_session("http://127.0.0.1:43510");
+            let 流 = ReliableStream::new(会话, 0, vec![json!({"role": "user", "content": "race"})]);
             {
                 let mut 元数据 = 流.元数据.lock().unwrap();
                 元数据.状态 = "completed".to_string();
                 元数据.终止 = true;
                 元数据.文本 = "winner".to_string();
             }
-            let 句柄 = 分配可靠流句柄();
-            获取可靠流池().lock().unwrap().insert(句柄, 流);
+            let 句柄 = alloc_reliable_stream_handle();
+            get_reliable_stream_pool().lock().unwrap().insert(句柄, 流);
 
             let 屏障 = Arc::new(std::sync::Barrier::new(3));
             let 提交屏障 = 屏障.clone();
@@ -4236,20 +4253,20 @@ mod tests {
 
             let 提交结果 = 提交线程.join().unwrap();
             let 放弃结果 = 放弃线程.join().unwrap();
-            let 快照: Value =
-                serde_json::from_str(&取C字符串(qi_llm_stream_v2_snapshot(句柄))).unwrap();
+            let snapshot: Value =
+                serde_json::from_str(&take_c_string(qi_llm_stream_v2_snapshot(句柄))).unwrap();
             match (提交结果, 放弃结果) {
                 (1, -2) => {
                     assert_eq!(qi_llm_get_history_count(会话), 2);
                     assert_eq!(qi_llm_history_revision(会话), 1);
-                    assert_eq!(快照["committed"], json!(true));
-                    assert_eq!(快照["aborted"], json!(false));
+                    assert_eq!(snapshot["committed"], json!(true));
+                    assert_eq!(snapshot["aborted"], json!(false));
                 }
                 (-3, 1) => {
                     assert_eq!(qi_llm_get_history_count(会话), 0);
                     assert_eq!(qi_llm_history_revision(会话), 0);
-                    assert_eq!(快照["committed"], json!(false));
-                    assert_eq!(快照["aborted"], json!(true));
+                    assert_eq!(snapshot["committed"], json!(false));
+                    assert_eq!(snapshot["aborted"], json!(true));
                 }
                 结果 => panic!("commit/abort 必须恰有一个成功，实际为 {结果:?}"),
             }
@@ -4260,29 +4277,29 @@ mod tests {
     }
 
     #[test]
-    fn stream_v2_能力报告且拒绝未实现provider() {
+    fn test_stream_v2_caps_and_reject_provider() {
         let 能力 = CString::new("stream_v2").unwrap();
         let 未知 = CString::new("stream_v3").unwrap();
         assert_eq!(qi_llm_runtime_capability(能力.as_ptr()), 1);
         assert_eq!(qi_llm_runtime_capability(未知.as_ptr()), 0);
 
-        let 会话 = 创建测试会话("http://127.0.0.1:43510");
+        let 会话 = create_test_session("http://127.0.0.1:43510");
         let 键 = CString::new("provider").unwrap();
         let 值 = CString::new("anthropic").unwrap();
         assert_eq!(qi_llm_set_config(会话, 键.as_ptr(), 值.as_ptr()), 1);
-        assert_eq!(打开V2流(会话, json!({"prompt": "unsupported"})), -2);
+        assert_eq!(open_v2_stream(会话, json!({"prompt": "unsupported"})), -2);
         qi_llm_close_session(会话);
     }
 
     // ── OpenAI（现状路径，回归保护） ──
 
     #[test]
-    fn openai_请求体形状不变() {
-        let mut 会话 = 建会话("openai");
+    fn test_openai_request_body_shape() {
+        let mut 会话 = make_test_session("openai");
         会话
             .配置
             .insert("system".to_string(), "你是助手".to_string());
-        let 体 = 会话.构建请求体("你好", false, false);
+        let 体 = 会话.build_request_body("你好", false, false);
         assert_eq!(体["model"], json!("test-model"));
         assert!(体["messages"].is_array());
         assert!(体["temperature"].is_number());
@@ -4297,21 +4314,27 @@ mod tests {
     }
 
     #[test]
-    fn openai_端点标准化不变() {
-        let 会话 = 建会话("openai");
-        assert_eq!(会话.请求端点(), "https://example.com/chat/completions");
-        let 会话2 = LLM会话::创建(
+    fn test_openai_endpoint_normalization() {
+        let 会话 = make_test_session("openai");
+        assert_eq!(
+            会话.request_endpoint(),
+            "https://example.com/chat/completions"
+        );
+        let 会话2 = LlmSession::new(
             "https://example.com/v1/chat/completions/".to_string(),
             "m".to_string(),
             None,
         );
-        assert_eq!(会话2.请求端点(), "https://example.com/v1/chat/completions");
+        assert_eq!(
+            会话2.request_endpoint(),
+            "https://example.com/v1/chat/completions"
+        );
     }
 
     // ── 对话多候选（OpenAI n 参数） ──
 
     #[test]
-    fn 多候选_解析全部choices() {
+    fn test_multi_candidate_parse_choices() {
         // mock 一个带 3 个 choices 的非流式响应，断言全部候选都被解析（不再只看 choices[0]）
         let 响应 = json!({
             "choices": [
@@ -4320,17 +4343,17 @@ mod tests {
                 {"index": 2, "message": {"role": "assistant", "content": Value::Null}}
             ]
         });
-        let 候选 = LLM会话::提取全部候选(&响应).unwrap();
+        let 候选 = LlmSession::extract_all_candidates(&响应).unwrap();
         // null content → 空串
         assert_eq!(候选, vec!["候选一", "候选二", ""]);
         // 缺 choices / choices 为空 → Err（不 panic）
-        assert!(LLM会话::提取全部候选(&json!({})).is_err());
-        assert!(LLM会话::提取全部候选(&json!({"choices": []})).is_err());
+        assert!(LlmSession::extract_all_candidates(&json!({})).is_err());
+        assert!(LlmSession::extract_all_candidates(&json!({"choices": []})).is_err());
     }
 
     #[test]
-    fn 多候选_FFI请求带n且历史只进第一个候选() {
-        let _守卫 = 环境锁().lock().unwrap();
+    fn test_multi_candidate_ffi_request_n() {
+        let _守卫 = env_lock().lock().unwrap();
         let 响应 = json!({
             "choices": [
                 {"index": 0, "message": {"role": "assistant", "content": "床前明月光"}},
@@ -4339,11 +4362,11 @@ mod tests {
             ],
             "usage": {"prompt_tokens": 5, "completion_tokens": 9, "total_tokens": 14}
         });
-        let (端点, rx) = 启动JSON服务(响应.to_string());
-        let 会话 = 创建测试会话(&端点);
+        let (端点, rx) = start_json_server(响应.to_string());
+        let 会话 = create_test_session(&端点);
         let 提示 = CString::new("写一句诗").unwrap();
 
-        let 文本 = 取C字符串(qi_llm_chat_choices(会话, 提示.as_ptr(), 3));
+        let 文本 = take_c_string(qi_llm_chat_choices(会话, 提示.as_ptr(), 3));
         let 数组: Value = serde_json::from_str(&文本).expect("返回值必须是 JSON 数组文本");
         assert_eq!(数组, json!(["床前明月光", "举头望明月", "低头思故乡"]));
 
@@ -4353,7 +4376,8 @@ mod tests {
 
         // 历史只进第一个候选（user + assistant 各一条，不分叉）
         assert_eq!(qi_llm_get_history_count(会话), 2);
-        let 历史: Value = serde_json::from_str(&取C字符串(qi_llm_get_history_json(会话))).unwrap();
+        let 历史: Value =
+            serde_json::from_str(&take_c_string(qi_llm_get_history_json(会话))).unwrap();
         assert_eq!(历史[0]["content"], json!("写一句诗"));
         assert_eq!(历史[1]["content"], json!("床前明月光"));
 
@@ -4365,13 +4389,13 @@ mod tests {
     // ── extra_body 逃生口 ──
 
     #[test]
-    fn 额外参数_新键直接并进请求体() {
-        let mut 会话 = 建会话("openai");
+    fn test_extra_params_merge_new_keys() {
+        let mut 会话 = make_test_session("openai");
         会话.配置.insert(
             "extra_body".to_string(),
             r#"{"enable_search": true, "reasoning_effort": "high"}"#.to_string(),
         );
-        let 体 = 会话.构建请求体("金价多少", false, false);
+        let 体 = 会话.build_request_body("金价多少", false, false);
         assert_eq!(体["enable_search"], json!(true));
         assert_eq!(体["reasoning_effort"], json!("high"));
         // 不碰原有字段
@@ -4381,14 +4405,14 @@ mod tests {
     /// 这条是这个功能的全部要害：tools 键会撞。
     /// 覆盖语义 = 开了联网搜索之后 agent 的函数工具静默消失，不报错。
     #[test]
-    fn 额外参数_数组是追加而不是覆盖工具() {
-        let mut 会话 = 建会话("openai");
+    fn test_extra_params_append_arrays() {
+        let mut 会话 = make_test_session("openai");
         会话.工具列表 = vec![json!({"type": "function", "function": {"name": "查持仓"}})];
         会话.配置.insert(
             "extra_body".to_string(),
             r#"{"tools": [{"google_search": {}}]}"#.to_string(),
         );
-        let 体 = 会话.构建请求体("我该加仓吗", false, true);
+        let 体 = 会话.build_request_body("我该加仓吗", false, true);
         let 工具 = 体["tools"].as_array().expect("tools 应当是数组");
         assert_eq!(工具.len(), 2, "自定义工具和内置搜索必须共存: {体:?}");
         assert_eq!(工具[0]["function"]["name"], json!("查持仓"));
@@ -4396,11 +4420,11 @@ mod tests {
     }
 
     #[test]
-    fn 额外参数_空值与坏JSON一律当没写() {
+    fn test_extra_params_ignore_empty_and_bad_json() {
         for 值 in ["", "   ", "不是JSON", "[1,2,3]", "\"字符串\""] {
-            let mut 会话 = 建会话("openai");
+            let mut 会话 = make_test_session("openai");
             会话.配置.insert("extra_body".to_string(), 值.to_string());
-            let 体 = 会话.构建请求体("你好", false, false);
+            let 体 = 会话.build_request_body("你好", false, false);
             assert_eq!(
                 体.as_object().unwrap().len(),
                 4,
@@ -4412,14 +4436,14 @@ mod tests {
     // ── Anthropic Messages API ──
 
     #[test]
-    fn anthropic_请求体形状() {
-        let mut 会话 = 建会话("anthropic");
+    fn test_anthropic_request_body_shape() {
+        let mut 会话 = make_test_session("anthropic");
         会话
             .配置
             .insert("system".to_string(), "你是助手".to_string());
         会话.历史.push(json!({"role": "user", "content": "1+1=?"}));
         会话.历史.push(json!({"role": "assistant", "content": "2"}));
-        let 体 = 会话.构建请求体("再加一", false, false);
+        let 体 = 会话.build_request_body("再加一", false, false);
 
         // 顶层 max_tokens 必填
         assert!(体["max_tokens"].is_i64(), "anthropic 必须有顶层 max_tokens");
@@ -4441,18 +4465,21 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_端点与图像块() {
-        let mut 会话 = 建会话("anthropic");
-        assert_eq!(会话.请求端点(), "https://example.com/v1/messages");
+    fn test_anthropic_endpoint_and_image_block() {
+        let mut 会话 = make_test_session("anthropic");
+        assert_eq!(会话.request_endpoint(), "https://example.com/v1/messages");
         会话.端点 = "https://api.anthropic.com/v1".to_string();
-        assert_eq!(会话.请求端点(), "https://api.anthropic.com/v1/messages");
+        assert_eq!(
+            会话.request_endpoint(),
+            "https://api.anthropic.com/v1/messages"
+        );
 
         // 图像：OpenAI 规范内容 → anthropic image + source(url)
         let 内容 = json!([
             {"type": "text", "text": "什么颜色?"},
             {"type": "image_url", "image_url": {"url": "https://img.example/red.png"}}
         ]);
-        let 体 = 会话.构建请求体带内容(Some(内容), false, false);
+        let 体 = 会话.build_request_body_with_content(Some(内容), false, false);
         let 块 = &体["messages"][0]["content"];
         assert_eq!(块[0]["type"], json!("text"));
         assert_eq!(块[1]["type"], json!("image"));
@@ -4461,10 +4488,10 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_工具定义与用量() {
-        let mut 会话 = 建会话("anthropic");
-        注册测试工具(&mut 会话);
-        let 体 = 会话.构建请求体("东京天气", false, true);
+    fn test_anthropic_tools_and_usage() {
+        let mut 会话 = make_test_session("anthropic");
+        register_test_tool(&mut 会话);
+        let 体 = 会话.build_request_body("东京天气", false, true);
         let 工具 = &体["tools"][0];
         assert_eq!(工具["name"], json!("get_weather"));
         assert!(工具["input_schema"]["properties"]["city"].is_object());
@@ -4474,13 +4501,13 @@ mod tests {
         );
 
         // usage 认 input_tokens/output_tokens
-        let 用量 = 会话.提取用量(&json!({"usage": {"input_tokens": 3, "output_tokens": 5}}));
+        let 用量 = 会话.extract_usage(&json!({"usage": {"input_tokens": 3, "output_tokens": 5}}));
         assert_eq!(用量, (3, 5, 8));
     }
 
     #[test]
-    fn anthropic_响应归一化() {
-        let 会话 = 建会话("anthropic");
+    fn test_anthropic_response_normalization() {
+        let 会话 = make_test_session("anthropic");
         let 响应 = json!({
             "content": [
                 {"type": "text", "text": "好的。"},
@@ -4488,7 +4515,7 @@ mod tests {
             ],
             "stop_reason": "tool_use"
         });
-        let 消息 = 会话.提取消息(&响应).unwrap();
+        let 消息 = 会话.extract_message(&响应).unwrap();
         assert_eq!(消息["role"], json!("assistant"));
         assert_eq!(消息["content"], json!("好的。"));
         assert_eq!(消息["tool_calls"][0]["id"], json!("tu_1"));
@@ -4506,8 +4533,8 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_工具结果转tool_result块() {
-        let mut 会话 = 建会话("anthropic");
+    fn test_anthropic_tool_result_blocks() {
+        let mut 会话 = make_test_session("anthropic");
         会话
             .历史
             .push(json!({"role": "user", "content": "东京天气"}));
@@ -4519,7 +4546,7 @@ mod tests {
         会话
             .历史
             .push(json!({"role": "tool", "tool_call_id": "tu_1", "content": "晴 25 度"}));
-        let 体 = 会话.构建继续请求体(false);
+        let 体 = 会话.build_continue_request_body(false);
         let 消息 = 体["messages"].as_array().unwrap();
         // assistant tool_calls → tool_use 块
         assert_eq!(消息[1]["content"][0]["type"], json!("tool_use"));
@@ -4533,14 +4560,14 @@ mod tests {
     // ── Gemini generateContent ──
 
     #[test]
-    fn gemini_请求体形状() {
-        let mut 会话 = 建会话("gemini");
+    fn test_gemini_request_body_shape() {
+        let mut 会话 = make_test_session("gemini");
         会话
             .配置
             .insert("system".to_string(), "你是助手".to_string());
         会话.历史.push(json!({"role": "user", "content": "1+1=?"}));
         会话.历史.push(json!({"role": "assistant", "content": "2"}));
-        let 体 = 会话.构建请求体("再加一", false, false);
+        let 体 = 会话.build_request_body("再加一", false, false);
 
         // 顶层 contents，role 映射 assistant → model
         let 内容 = 体["contents"].as_array().unwrap();
@@ -4560,19 +4587,19 @@ mod tests {
         assert!(体.get("model").is_none());
         assert!(体.get("messages").is_none());
         assert_eq!(
-            会话.请求端点(),
+            会话.request_endpoint(),
             "https://example.com/models/test-model:generateContent"
         );
     }
 
     #[test]
-    fn gemini_图像部件() {
-        let 会话 = 建会话("gemini");
+    fn test_gemini_image_parts() {
+        let 会话 = make_test_session("gemini");
         let 内容 = json!([
             {"type": "text", "text": "什么颜色?"},
             {"type": "image_url", "image_url": {"url": "https://img.example/red.png"}}
         ]);
-        let 体 = 会话.构建请求体带内容(Some(内容), false, false);
+        let 体 = 会话.build_request_body_with_content(Some(内容), false, false);
         let 部件 = &体["contents"][0]["parts"];
         assert_eq!(部件[0]["text"], json!("什么颜色?"));
         assert_eq!(
@@ -4582,18 +4609,18 @@ mod tests {
     }
 
     #[test]
-    fn gemini_工具定义() {
-        let mut 会话 = 建会话("gemini");
-        注册测试工具(&mut 会话);
-        let 体 = 会话.构建请求体("东京天气", false, true);
+    fn test_gemini_tool_defs() {
+        let mut 会话 = make_test_session("gemini");
+        register_test_tool(&mut 会话);
+        let 体 = 会话.build_request_body("东京天气", false, true);
         let 声明 = &体["tools"][0]["functionDeclarations"][0];
         assert_eq!(声明["name"], json!("get_weather"));
         assert!(声明["parameters"]["properties"]["city"].is_object());
     }
 
     #[test]
-    fn gemini_响应归一化与用量() {
-        let 会话 = 建会话("gemini");
+    fn test_gemini_response_and_usage() {
+        let 会话 = make_test_session("gemini");
         let 响应 = json!({
             "candidates": [{
                 "content": {"role": "model", "parts": [{"text": "答案是 3"}]},
@@ -4605,27 +4632,27 @@ mod tests {
                 "totalTokenCount": 11
             }
         });
-        let 消息 = 会话.提取消息(&响应).unwrap();
+        let 消息 = 会话.extract_message(&响应).unwrap();
         assert_eq!(消息["content"], json!("答案是 3"));
-        assert_eq!(会话.提取用量(&响应), (7, 4, 11));
+        assert_eq!(会话.extract_usage(&响应), (7, 4, 11));
     }
 
     #[test]
-    fn 设置配置切换provider() {
+    fn test_set_config_switch_provider() {
         // 走 FFI 配置口：设置配置(会话,"provider","anthropic")
         let 句柄 = {
-            let 会话 = LLM会话::创建("https://example.com".into(), "m".into(), None);
-            let mut 计数器 = 获取会话计数器().lock().unwrap();
+            let 会话 = LlmSession::new("https://example.com".into(), "m".into(), None);
+            let mut 计数器 = get_session_counter().lock().unwrap();
             *计数器 += 1;
             let 句柄 = *计数器;
-            获取会话池().lock().unwrap().insert(句柄, 会话);
+            get_session_pool().lock().unwrap().insert(句柄, 会话);
             句柄
         };
         let 键 = std::ffi::CString::new("provider").unwrap();
         let 值 = std::ffi::CString::new("Anthropic").unwrap();
         assert_eq!(qi_llm_set_config(句柄, 键.as_ptr(), 值.as_ptr()), 1);
         {
-            let 池 = 获取会话池().lock().unwrap();
+            let 池 = get_session_pool().lock().unwrap();
             assert_eq!(池.get(&句柄).unwrap().提供商, "anthropic"); // 大小写归一
         }
         qi_llm_close_session(句柄);
@@ -4634,20 +4661,20 @@ mod tests {
     // ── 嵌入磁带（形状 + 回放，不打网络） ──
 
     #[test]
-    fn 嵌入_响应解析形状() {
+    fn test_embed_response_parse_shape() {
         // 正常 OpenAI 兼容形状：data[0].embedding
         let 体 = json!({"data": [{"embedding": [0.1, 0.2, -0.3]}]});
-        let v = LLM会话::解析嵌入响应(&体).unwrap();
+        let v = LlmSession::parse_embed_response(&体).unwrap();
         assert_eq!(v, vec![0.1, 0.2, -0.3]);
         // 缺字段 → Err（不 panic）
-        assert!(LLM会话::解析嵌入响应(&json!({"data": []})).is_err());
-        assert!(LLM会话::解析嵌入响应(&json!({})).is_err());
+        assert!(LlmSession::parse_embed_response(&json!({"data": []})).is_err());
+        assert!(LlmSession::parse_embed_response(&json!({})).is_err());
     }
 
     #[test]
-    fn 嵌入_磁带回放命中不打网络() {
+    fn test_embed_tape_replay_offline() {
         // QI_LLM_REPLAY 是进程级开关，会误伤并行中真打 mock 网络的测试 —— 持环境锁串行化。
-        let _守卫 = 环境锁().lock().unwrap();
+        let _守卫 = env_lock().lock().unwrap();
         // 磁带指向临时文件，避免污染工作目录；REPLAY 下命中即返回，绝不上网。
         let 临时 = std::env::temp_dir().join(format!(
             "qi_llm_embed_tape_test_{}.json",
@@ -4655,18 +4682,18 @@ mod tests {
         ));
         std::env::set_var("QI_LLM_TAPE", &临时);
 
-        let 会话 = LLM会话::创建(
+        let 会话 = LlmSession::new(
             "https://example.com/v1".into(),
             "text-embedding-v4".into(),
             Some("k".into()),
         );
         // 键必须由与 嵌入 内部相同的请求体算出（{"model","input"}）
         let 请求体 = json!({ "model": "text-embedding-v4", "input": "小猫" });
-        let 键 = 磁带::请求键(&请求体);
-        磁带::存(&键, &json!({"data": [{"embedding": [1.0, 2.0, 3.0]}]}));
+        let 键 = 磁带::request_key(&请求体);
+        磁带::put(&键, &json!({"data": [{"embedding": [1.0, 2.0, 3.0]}]}));
 
         std::env::set_var("QI_LLM_REPLAY", "1");
-        let v = 会话.嵌入("小猫").expect("嵌入回放应命中磁带");
+        let v = 会话.embed("小猫").expect("嵌入回放应命中磁带");
         std::env::remove_var("QI_LLM_REPLAY");
 
         assert_eq!(v, vec![1.0, 2.0, 3.0]);
@@ -4676,21 +4703,21 @@ mod tests {
     // ── 流式磁带（录制/回放，不打网络） ──
 
     #[test]
-    fn 流式磁带_键空间与非流式隔离() {
+    fn test_stream_tape_key_isolation() {
         let 请求体 = json!({
             "model": "m",
             "messages": [{"role": "user", "content": "打字机"}],
             "stream": true
         });
-        let 流键 = 流式磁带键(&请求体);
+        let 流键 = stream_tape_key(&请求体);
         assert!(流键.starts_with("stream:"));
         // 前缀之外与非流式键一致（请求键 已剔 stream 字段）
-        assert_eq!(&流键["stream:".len()..], 磁带::请求键(&请求体));
-        assert_ne!(流键, 磁带::请求键(&请求体));
+        assert_eq!(&流键["stream:".len()..], 磁带::request_key(&请求体));
+        assert_ne!(流键, 磁带::request_key(&请求体));
     }
 
     #[test]
-    fn 流式磁带_录制回放_roundtrip() {
+    fn test_stream_tape_record_replay() {
         // 磁带指到临时文件，避免污染工作目录
         let 临时 = std::env::temp_dir().join(format!(
             "qi_llm_stream_tape_test_{}.json",
@@ -4703,20 +4730,20 @@ mod tests {
             "messages": [{"role": "user", "content": "夸夸小朋友"}],
             "stream": true
         });
-        let 键 = 流式磁带键(&请求体);
+        let 键 = stream_tape_key(&请求体);
         // 手工「录制」：存一条流式块列表
-        磁带::存(&键, &json!(["你好", "，", "世界"]));
+        磁带::put(&键, &json!(["你好", "，", "世界"]));
 
         // 「回放」：取出 → 解析 → 回放流逐块吐出、尽头 None
-        let 值 = 磁带::取(&键).expect("磁带应命中");
-        let (块列表, 工具调用) = 解析流式磁带值(&值);
+        let 值 = 磁带::get(&键).expect("磁带应命中");
+        let (块列表, 工具调用) = parse_stream_tape_val(&值);
         assert!(工具调用.is_empty());
-        let mut 流 = LLM流::创建回放(1, "夸夸小朋友".into(), 块列表, 工具调用, false, false);
-        assert_eq!(流.读取下个片段().unwrap(), Some("你好".to_string()));
-        assert_eq!(流.读取下个片段().unwrap(), Some("，".to_string()));
-        assert_eq!(流.读取下个片段().unwrap(), Some("世界".to_string()));
-        assert_eq!(流.读取下个片段().unwrap(), None);
-        assert_eq!(流.读取下个片段().unwrap(), None, "尽头应稳定返回 None");
+        let mut 流 = LlmStream::new_replay(1, "夸夸小朋友".into(), 块列表, 工具调用, false, false);
+        assert_eq!(流.read_next_chunk().unwrap(), Some("你好".to_string()));
+        assert_eq!(流.read_next_chunk().unwrap(), Some("，".to_string()));
+        assert_eq!(流.read_next_chunk().unwrap(), Some("世界".to_string()));
+        assert_eq!(流.read_next_chunk().unwrap(), None);
+        assert_eq!(流.read_next_chunk().unwrap(), None, "尽头应稳定返回 None");
         // 累计 拼好完整内容（保存流历史 依赖它写会话历史）
         assert_eq!(流.累计, "你好，世界");
 
@@ -4724,7 +4751,7 @@ mod tests {
     }
 
     #[test]
-    fn 流式磁带_工具流回放_恢复tool_calls() {
+    fn test_stream_tape_tool_calls_replay() {
         let 值 = json!({
             "chunks": ["我来查查"],
             "tool_calls": [{
@@ -4733,12 +4760,12 @@ mod tests {
                 "function": {"name": "get_weather", "arguments": "{\"city\":\"东京\"}"}
             }]
         });
-        let (块列表, 工具调用) = 解析流式磁带值(&值);
+        let (块列表, 工具调用) = parse_stream_tape_val(&值);
         assert_eq!(工具调用.len(), 1);
-        let mut 流 = LLM流::创建回放(1, "东京天气".into(), 块列表, 工具调用, true, false);
-        assert_eq!(流.读取下个片段().unwrap(), Some("我来查查".to_string()));
-        assert_eq!(流.读取下个片段().unwrap(), None);
-        let 消息 = 流.组装助手消息();
+        let mut 流 = LlmStream::new_replay(1, "东京天气".into(), 块列表, 工具调用, true, false);
+        assert_eq!(流.read_next_chunk().unwrap(), Some("我来查查".to_string()));
+        assert_eq!(流.read_next_chunk().unwrap(), None);
+        let 消息 = 流.assemble_assistant_msg();
         assert_eq!(消息["content"], json!("我来查查"));
         assert_eq!(消息["tool_calls"][0]["id"], json!("tc_1"));
         assert_eq!(
@@ -4755,13 +4782,13 @@ mod tests {
 
     /// 建一个真在池子里的会话，返回句柄。缓存这几个 FFI 都要走会话池。
     fn pooled_session() -> i64 {
-        let mut counter = 获取会话计数器().lock().unwrap();
+        let mut counter = get_session_counter().lock().unwrap();
         *counter += 1;
         let handle = *counter;
         drop(counter);
-        获取会话池().lock().unwrap().insert(
+        get_session_pool().lock().unwrap().insert(
             handle,
-            LLM会话::创建("https://example.com".into(), "m".into(), None),
+            LlmSession::new("https://example.com".into(), "m".into(), None),
         );
         handle
     }
@@ -4778,7 +4805,7 @@ mod tests {
         assert_eq!(qi_llm_record_cache(h, 200, 0), 1);
         assert_eq!(qi_llm_budget_used(h), 10, "缓存量不许混进预算");
 
-        let pool = 获取会话池().lock().unwrap();
+        let pool = get_session_pool().lock().unwrap();
         let s = pool.get(&h).unwrap();
         assert_eq!(s.last_cache, (200, 0), "last_cache 是最近一次，不是累计");
         assert_eq!(s.cache_read_total, 320);
@@ -4790,7 +4817,7 @@ mod tests {
         let h = pooled_session();
         assert_eq!(qi_llm_record_cache(h, -1, 5), 0);
         assert_eq!(qi_llm_record_cache(999_999_999, 1, 1), 0);
-        let pool = 获取会话池().lock().unwrap();
+        let pool = get_session_pool().lock().unwrap();
         assert_eq!(pool.get(&h).unwrap().cache_read_total, 0);
     }
 
@@ -4840,7 +4867,7 @@ mod tests {
 
     #[test]
     fn anthropic_prompt_cache_dual_breakpoints_and_auto_extraction() {
-        let mut s = 建会话("anthropic");
+        let mut s = make_test_session("anthropic");
         s.配置
             .insert("system".into(), "You are a helpful agent.".into());
         s.配置.insert("prompt_cache".into(), "1".into());
@@ -4852,7 +4879,7 @@ mod tests {
                 "parameters": {"type": "object"}
             }
         }));
-        let body = s.构建请求体("hello", false, true);
+        let body = s.build_request_body("hello", false, true);
         // Breakpoint 1a: system block
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         // Breakpoint 1b: last tool
@@ -4864,7 +4891,7 @@ mod tests {
         );
 
         // Auto cache usage extraction on Anthropic
-        s.记账响应(&json!({
+        s.record_response_usage(&json!({
             "usage": {
                 "input_tokens": 20,
                 "output_tokens": 10,
@@ -4877,8 +4904,8 @@ mod tests {
         assert_eq!(s.cache_write_total, 50);
 
         // OpenAI / DeepSeek auto cache extraction
-        let mut o = 建会话("openai");
-        o.记账响应(&json!({
+        let mut o = make_test_session("openai");
+        o.record_response_usage(&json!({
             "usage": {
                 "prompt_tokens": 100,
                 "completion_tokens": 20,
@@ -4891,12 +4918,12 @@ mod tests {
 
     #[test]
     fn anthropic_split_system_dynamic_preserves_cache_block() {
-        let mut s = 建会话("anthropic");
+        let mut s = make_test_session("anthropic");
         s.配置.insert("system".into(), "Static rules.".into());
         s.配置
             .insert("system_dynamic".into(), "Current time: 2026-12-16".into());
         s.配置.insert("prompt_cache".into(), "1".into());
-        let body = s.构建请求体("hi", false, false);
+        let body = s.build_request_body("hi", false, false);
         let blocks = body["system"].as_array().expect("system should be array");
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0]["text"], "Static rules.");
@@ -4906,28 +4933,28 @@ mod tests {
 
         // Without prompt_cache, static + dynamic join cleanly
         s.配置.insert("prompt_cache".into(), "0".into());
-        let body2 = s.构建请求体("hi", false, false);
+        let body2 = s.build_request_body("hi", false, false);
         assert_eq!(body2["system"], "Static rules.\n\nCurrent time: 2026-12-16");
     }
 
     #[test]
     fn openai_and_gemini_append_system_dynamic_at_suffix() {
-        let mut o = 建会话("openai");
+        let mut o = make_test_session("openai");
         o.配置.insert("system".into(), "Static prefix.".into());
         o.配置
             .insert("system_dynamic".into(), "Turn context.".into());
-        let obody = o.构建请求体("hi", false, false);
+        let obody = o.build_request_body("hi", false, false);
         assert_eq!(obody["messages"][0]["role"], "system");
         assert_eq!(
             obody["messages"][0]["content"],
             "Static prefix.\n\nTurn context."
         );
 
-        let mut g = 建会话("gemini");
+        let mut g = make_test_session("gemini");
         g.配置.insert("system".into(), "Static prefix.".into());
         g.配置
             .insert("system_dynamic".into(), "Turn context.".into());
-        let gbody = g.构建请求体("hi", false, false);
+        let gbody = g.build_request_body("hi", false, false);
         assert_eq!(
             gbody["systemInstruction"]["parts"][0]["text"],
             "Static prefix.\n\nTurn context."
@@ -4943,10 +4970,10 @@ mod tests {
         let reason = CString::new("user_cancelled").unwrap();
         assert_eq!(qi_cancel_trigger(tok, reason.as_ptr()), 1);
 
-        let mut s = 建会话("openai");
+        let mut s = make_test_session("openai");
         s.配置.insert("cancel_token".into(), tok.to_string());
-        let body = s.构建请求体("hello", false, false);
-        let err = s.发送请求体(body).unwrap_err();
+        let body = s.build_request_body("hello", false, false);
+        let err = s.send_request_body(body).unwrap_err();
         assert!(err.contains("请求已取消"), "unexpected err: {err}");
         assert!(err.contains("user_cancelled"), "unexpected err: {err}");
         assert_eq!(qi_cancel_free(tok), 1);

@@ -75,7 +75,7 @@ pub extern "C" fn qi_async_free_frame(ptr: *mut u8, size: i64) {
 pub extern "C" fn qi_async_spawn_poll(poll_fn: extern "C" fn(*mut u8), frame: *mut u8) {
     let poll_addr = poll_fn as usize;
     let frame_addr = frame as usize;
-    let rt = crate::async_runtime::ffi::全局异步运行时();
+    let rt = crate::async_runtime::ffi::global_async_runtime();
     rt.spawn(async move {
         unsafe {
             let pf: extern "C" fn(*mut u8) = std::mem::transmute(poll_addr);

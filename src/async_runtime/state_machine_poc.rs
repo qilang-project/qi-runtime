@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 
 /// 模拟 异步 函数 加一异步() 的 frame
 #[repr(C)]
-struct Frame加一异步 {
+struct AddOneAsyncFrame {
     state: i64,
     /// 当前正在 await 的 Future（poll 时取它的值）
     awaited_future: *mut Future,
@@ -40,9 +40,9 @@ struct Frame加一异步 {
 }
 
 /// 模拟 异步 函数 入口 —— 编译器会生成等价代码
-fn 加一异步() -> *mut Future {
+fn add_one_async() -> *mut Future {
     // alloc frame
-    let frame = Box::new(Frame加一异步 {
+    let frame = Box::new(AddOneAsyncFrame {
         state: 0,
         awaited_future: std::ptr::null_mut(),
         return_future: std::ptr::null_mut(),
@@ -54,25 +54,25 @@ fn 加一异步() -> *mut Future {
     let ret_fut = Box::new(Future::pending());
     let ret_fut_ptr = Box::into_raw(ret_fut);
     unsafe {
-        (*(frame_ptr as *mut Frame加一异步)).return_future = ret_fut_ptr;
+        (*(frame_ptr as *mut AddOneAsyncFrame)).return_future = ret_fut_ptr;
     }
 
     // 第一次 poll —— 在调用方线程里直接跑（编译器 codegen 会 spawn）
-    poll_加一异步(frame_ptr);
+    poll_add_one_async(frame_ptr);
 
     ret_fut_ptr
 }
 
 /// 模拟 codegen 生成的 _poll fn
-extern "C" fn poll_加一异步(frame_ptr: *mut u8) {
-    let frame = unsafe { &mut *(frame_ptr as *mut Frame加一异步) };
+extern "C" fn poll_add_one_async(frame_ptr: *mut u8) {
+    let frame = unsafe { &mut *(frame_ptr as *mut AddOneAsyncFrame) };
 
     loop {
         match frame.state {
             // ───────── state 0：initial ─────────
             0 => {
                 // 等待 异步获取40() — 调子函数取 Future
-                let fut = 异步获取40();
+                let fut = async_get_40();
                 frame.awaited_future = fut;
 
                 // 检查是否已就绪（fast path 跳过 waker 注册）
@@ -86,7 +86,7 @@ extern "C" fn poll_加一异步(frame_ptr: *mut u8) {
                 // pending —— transition 到 state 1，注册 waker
                 frame.state = 1;
                 let waker = StateMachineWaker {
-                    poll_fn: poll_加一异步,
+                    poll_fn: poll_add_one_async,
                     frame: frame_ptr as usize,
                 };
                 unsafe {
@@ -125,7 +125,7 @@ extern "C" fn poll_加一异步(frame_ptr: *mut u8) {
                 // 标记 done，free frame
                 frame.state = -1;
                 unsafe {
-                    drop(Box::from_raw(frame as *mut Frame加一异步));
+                    drop(Box::from_raw(frame as *mut AddOneAsyncFrame));
                 }
                 return;
             }
@@ -136,7 +136,7 @@ extern "C" fn poll_加一异步(frame_ptr: *mut u8) {
 }
 
 /// 模拟 codegen 生成的 异步获取40() —— 返回延迟 5ms 后 complete(40) 的 Future
-fn 异步获取40() -> *mut Future {
+fn async_get_40() -> *mut Future {
     let fut = Box::new(Future::pending());
     let fut_ptr = Box::into_raw(fut);
     // 拷一份 Arc 到后台 task
@@ -170,7 +170,7 @@ pub extern "C" fn qi_async_state_machine_poc_run() -> i64 {
         .unwrap();
 
     rt.block_on(async {
-        let ret_fut = 加一异步();
+        let ret_fut = add_one_async();
 
         // 等 ret_fut 完成 —— 用 sync await 模拟 caller 调用
         // 注：现实中 caller 也会是状态机 / tokio task，这里用 sync 是 PoC 简化
@@ -219,7 +219,7 @@ mod tests {
 
         let result = rt.block_on(async {
             let start = std::time::Instant::now();
-            let ret_fut = 加一异步();
+            let ret_fut = add_one_async();
 
             // 在状态机暂停期间，这条 task 应该能跑
             let mut counter = 0i32;

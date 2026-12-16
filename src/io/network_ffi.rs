@@ -17,17 +17,17 @@ use std::time::Duration;
 // Unix 下是 RawFd；Windows 下 SOCKET 句柄被官方保证可用 32 位表示
 // （见 MSDN：socket handles fit in 32 bits for interop），故 `as i32` 安全。
 #[cfg(unix)]
-fn 原始套接字<T: std::os::fd::AsRawFd>(s: &T) -> i32 {
+fn raw_socket_fd<T: std::os::fd::AsRawFd>(s: &T) -> i32 {
     s.as_raw_fd()
 }
 #[cfg(windows)]
-fn 原始套接字<T: std::os::windows::io::AsRawSocket>(s: &T) -> i32 {
+fn raw_socket_fd<T: std::os::windows::io::AsRawSocket>(s: &T) -> i32 {
     s.as_raw_socket() as i32
 }
 
 // 全局网络接口实例
 use std::sync::OnceLock;
-static 全局网络接口: OnceLock<NetworkInterface> = OnceLock::new();
+static GLOBAL_NET_IFACE: OnceLock<NetworkInterface> = OnceLock::new();
 
 // 用 DashMap 替换 Mutex<HashMap>：连接查找走分片锁，**不同句柄的并发操作不再
 // 互相阻塞**。每个 TcpConnection 还是裹一层 Mutex —— 是为了 read/write 需要
@@ -42,37 +42,38 @@ static 全局网络接口: OnceLock<NetworkInterface> = OnceLock::new();
 // 而挂起的写锁又挡住该 shard 后续所有读者：一次 accept 就能把整个 shard 上的
 // 活跃连接冻住几百毫秒，超时→重连→更多 accept，雪崩式尾延迟
 // （wrk 实测 99% 从 µs 级尖到 323ms+ / 一轮 20 个超时都源于此）。
-static TCP连接池: OnceLock<DashMap<i64, std::sync::Arc<Mutex<TcpConnection>>>> = OnceLock::new();
-static 连接句柄计数器: AtomicI64 = AtomicI64::new(0);
+static TCP_CONN_POOL: OnceLock<DashMap<i64, std::sync::Arc<Mutex<TcpConnection>>>> =
+    OnceLock::new();
+static CONN_HANDLE_COUNTER: AtomicI64 = AtomicI64::new(0);
 
-fn 获取网络接口() -> Option<&'static NetworkInterface> {
-    全局网络接口.get()
+fn get_net_iface() -> Option<&'static NetworkInterface> {
+    GLOBAL_NET_IFACE.get()
 }
 
-fn 初始化网络接口() {
-    全局网络接口.get_or_init(|| {
+fn init_net_iface() {
+    GLOBAL_NET_IFACE.get_or_init(|| {
         NetworkInterface::new().unwrap_or_else(|_| panic!("Failed to initialize network interface"))
     });
 }
 
-fn 获取连接池() -> &'static DashMap<i64, std::sync::Arc<Mutex<TcpConnection>>> {
-    TCP连接池.get_or_init(DashMap::new)
+fn get_conn_pool() -> &'static DashMap<i64, std::sync::Arc<Mutex<TcpConnection>>> {
+    TCP_CONN_POOL.get_or_init(DashMap::new)
 }
 
 /// 按句柄取连接的 Arc 克隆 —— shard guard 在本函数内立即释放，
 /// 调用方随后在 guard 之外做（可能阻塞的）IO。
 #[inline]
-fn 取连接(handle: i64) -> Option<std::sync::Arc<Mutex<TcpConnection>>> {
-    获取连接池().get(&handle).map(|e| e.value().clone())
+fn get_conn(handle: i64) -> Option<std::sync::Arc<Mutex<TcpConnection>>> {
+    get_conn_pool().get(&handle).map(|e| e.value().clone())
 }
 
-fn 下一个句柄() -> i64 {
-    连接句柄计数器.fetch_add(1, Ordering::Relaxed) + 1
+fn next_handle() -> i64 {
+    CONN_HANDLE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// 克隆TCP连接的流（保留原连接在池中）
-pub(crate) fn 克隆TCP流(handle: i64) -> Option<std::net::TcpStream> {
-    let arc = 取连接(handle)?;
+pub(crate) fn clone_tcp_stream(handle: i64) -> Option<std::net::TcpStream> {
+    let arc = get_conn(handle)?;
     let conn = arc.lock().unwrap_or_else(|e| e.into_inner());
     conn.try_clone_stream().ok()
 }
@@ -80,7 +81,7 @@ pub(crate) fn 克隆TCP流(handle: i64) -> Option<std::net::TcpStream> {
 /// 初始化网络模块
 #[no_mangle]
 pub extern "C" fn qi_network_init() {
-    初始化网络接口();
+    init_net_iface();
 }
 
 // ===== Listener 模式控制（详细实现在文件后部，访问 TCP服务器池）=====
@@ -94,8 +95,8 @@ pub extern "C" fn qi_network_tcp_connect(host: *const c_char, port: u16, timeout
     }
 
     // 确保网络接口已初始化
-    if 获取网络接口().is_none() {
-        初始化网络接口();
+    if get_net_iface().is_none() {
+        init_net_iface();
     }
 
     unsafe {
@@ -108,8 +109,8 @@ pub extern "C" fn qi_network_tcp_connect(host: *const c_char, port: u16, timeout
 
         match TcpConnection::connect(配置) {
             Ok(连接) => {
-                let 句柄 = 下一个句柄();
-                获取连接池().insert(句柄, std::sync::Arc::new(Mutex::new(连接)));
+                let 句柄 = next_handle();
+                get_conn_pool().insert(句柄, std::sync::Arc::new(Mutex::new(连接)));
                 句柄
             }
             Err(_) => -1,
@@ -126,7 +127,7 @@ pub extern "C" fn qi_network_tcp_read(handle: i64, buffer: *mut u8, buffer_size:
     }
 
     // 先克隆 Arc 放掉 shard guard，再做阻塞 read —— 不挡池上的 insert/remove
-    if let Some(连接arc) = 取连接(handle) {
+    if let Some(连接arc) = get_conn(handle) {
         let mut 连接 = 连接arc.lock().unwrap();
         let 缓冲区 = unsafe { std::slice::from_raw_parts_mut(buffer, buffer_size as usize) };
         match 连接.read(缓冲区) {
@@ -146,7 +147,7 @@ pub extern "C" fn qi_network_tcp_write(handle: i64, data: *const u8, data_size: 
         return -1;
     }
 
-    if let Some(连接arc) = 取连接(handle) {
+    if let Some(连接arc) = get_conn(handle) {
         let mut 连接 = 连接arc.lock().unwrap();
         let 数据 = unsafe { std::slice::from_raw_parts(data, data_size as usize) };
         match 连接.write(数据) {
@@ -168,7 +169,7 @@ pub extern "C" fn qi_network_tcp_read_string(handle: i64, buffer_size: i64) -> *
 
     let mut 缓冲区 = vec![0u8; buffer_size as usize];
 
-    if let Some(连接arc) = 取连接(handle) {
+    if let Some(连接arc) = get_conn(handle) {
         let mut 连接 = 连接arc.lock().unwrap();
         if let Ok(size) = 连接.read(&mut 缓冲区) {
             if size > 0 {
@@ -196,7 +197,7 @@ pub extern "C" fn qi_network_tcp_write_string(handle: i64, data: *const c_char) 
         let 数据字符串 = CStr::from_ptr(data).to_string_lossy();
         let 数据字节 = 数据字符串.as_bytes();
 
-        if let Some(连接arc) = 取连接(handle) {
+        if let Some(连接arc) = get_conn(handle) {
             let mut 连接 = 连接arc.lock().unwrap();
             match 连接.write(数据字节) {
                 Ok(字节数) => {
@@ -215,7 +216,7 @@ pub extern "C" fn qi_network_tcp_write_string(handle: i64, data: *const c_char) 
 /// 返回 1 成功，0 失败
 #[no_mangle]
 pub extern "C" fn qi_network_tcp_close(handle: i64) -> i64 {
-    if 获取连接池().remove(&handle).is_some() {
+    if get_conn_pool().remove(&handle).is_some() {
         1
     } else {
         0
@@ -226,7 +227,7 @@ pub extern "C" fn qi_network_tcp_close(handle: i64) -> i64 {
 /// 返回 1 成功，0 失败
 #[no_mangle]
 pub extern "C" fn qi_network_tcp_flush(handle: i64) -> i64 {
-    if let Some(连接arc) = 取连接(handle) {
+    if let Some(连接arc) = get_conn(handle) {
         let mut 连接 = 连接arc.lock().unwrap();
         match 连接.flush() {
             Ok(_) => 1,
@@ -240,7 +241,7 @@ pub extern "C" fn qi_network_tcp_flush(handle: i64) -> i64 {
 /// 获取 TCP 连接已读取的字节数
 #[no_mangle]
 pub extern "C" fn qi_network_tcp_bytes_read(handle: i64) -> i64 {
-    if let Some(连接arc) = 取连接(handle) {
+    if let Some(连接arc) = get_conn(handle) {
         let 连接 = 连接arc.lock().unwrap();
         连接.bytes_read() as i64
     } else {
@@ -251,7 +252,7 @@ pub extern "C" fn qi_network_tcp_bytes_read(handle: i64) -> i64 {
 /// 获取 TCP 连接已写入的字节数
 #[no_mangle]
 pub extern "C" fn qi_network_tcp_bytes_written(handle: i64) -> i64 {
-    if let Some(连接arc) = 取连接(handle) {
+    if let Some(连接arc) = get_conn(handle) {
         let 连接 = 连接arc.lock().unwrap();
         连接.bytes_written() as i64
     } else {
@@ -337,10 +338,10 @@ use std::net::TcpListener;
 use std::sync::Arc;
 
 // TCP 服务器监听器池：用 DashMap，listener.accept(&self) 不需要内层锁
-static TCP服务器池: OnceLock<DashMap<i64, Arc<TcpListener>>> = OnceLock::new();
+static TCP_SERVER_POOL: OnceLock<DashMap<i64, Arc<TcpListener>>> = OnceLock::new();
 
-fn 获取服务器池() -> &'static DashMap<i64, Arc<TcpListener>> {
-    TCP服务器池.get_or_init(DashMap::new)
+fn get_server_pool() -> &'static DashMap<i64, Arc<TcpListener>> {
+    TCP_SERVER_POOL.get_or_init(DashMap::new)
 }
 
 /// 创建 TCP 服务器监听指定端口
@@ -359,11 +360,11 @@ pub extern "C" fn qi_network_tcp_listen(host: *const c_char, port: u16, _backlog
             Ok(listener) => {
                 // 登记 listener 的 raw socket —— SIGINT 时 handler 会 shutdown 它，
                 // 让任何阻塞在 accept() 上的线程立即返回 -1。
-                let raw_fd = 原始套接字(&listener);
+                let raw_fd = raw_socket_fd(&listener);
                 crate::stdlib::signal_ffi::qi_signal_register_listener_fd(raw_fd);
 
-                let 句柄 = 下一个句柄();
-                获取服务器池().insert(句柄, Arc::new(listener));
+                let 句柄 = next_handle();
+                get_server_pool().insert(句柄, Arc::new(listener));
                 句柄
             }
             Err(_) => -1,
@@ -377,7 +378,7 @@ pub extern "C" fn qi_network_tcp_listen(host: *const c_char, port: u16, _backlog
 pub extern "C" fn qi_network_tcp_accept(server_handle: i64) -> i64 {
     // 关键：先把 Arc 克隆出来，立刻 drop dashmap 的 shard guard。
     // 否则 accept() 可能阻塞数小时，期间这个 shard 上其他 listener 操作全卡死。
-    let listener = match 获取服务器池().get(&server_handle) {
+    let listener = match get_server_pool().get(&server_handle) {
         Some(entry) => entry.clone(),
         None => return -1,
     };
@@ -385,8 +386,8 @@ pub extern "C" fn qi_network_tcp_accept(server_handle: i64) -> i64 {
     match listener.accept() {
         Ok((stream, _addr)) => match TcpConnection::from_stream(stream) {
             Ok(连接) => {
-                let 句柄 = 下一个句柄();
-                获取连接池().insert(句柄, std::sync::Arc::new(Mutex::new(连接)));
+                let 句柄 = next_handle();
+                get_conn_pool().insert(句柄, std::sync::Arc::new(Mutex::new(连接)));
                 句柄
             }
             Err(_) => -1,
@@ -399,11 +400,9 @@ pub extern "C" fn qi_network_tcp_accept(server_handle: i64) -> i64 {
 /// 返回 1 成功，0 失败
 #[no_mangle]
 pub extern "C" fn qi_network_tcp_server_close(server_handle: i64) -> i64 {
-    match 获取服务器池().remove(&server_handle) {
+    match get_server_pool().remove(&server_handle) {
         Some((_, listener)) => {
-            crate::stdlib::signal_ffi::qi_signal_unregister_listener_fd(原始套接字(
-                &*listener,
-            ));
+            crate::stdlib::signal_ffi::qi_signal_unregister_listener_fd(raw_socket_fd(&*listener));
             1
         }
         None => 0,
@@ -423,7 +422,7 @@ pub extern "C" fn qi_network_tcp_read_bytes(handle: i64, buffer_size: i64) -> i6
 
     // 关键路径：keep-alive 连接的 goroutine 大部分时间阻塞在这个 read 里等
     // 下一条请求 —— 必须先克隆 Arc 放掉 shard guard 再 read，绝不能持 guard 阻塞。
-    let n = match 取连接(handle) {
+    let n = match get_conn(handle) {
         Some(连接arc) => {
             let mut conn = 连接arc.lock().unwrap();
             match conn.read(&mut buf) {
@@ -466,7 +465,7 @@ pub extern "C" fn qi_network_tcp_write_bytes(handle: i64, bytes_handle: i64) -> 
         }
     };
 
-    if let Some(连接arc) = 取连接(handle) {
+    if let Some(连接arc) = get_conn(handle) {
         let mut c = 连接arc.lock().unwrap();
         let mut written = 0usize;
         while written < data.len() {
@@ -491,7 +490,7 @@ pub extern "C" fn qi_network_tcp_listener_set_nonblocking(
     server_handle: i64,
     nonblocking: i64,
 ) -> i64 {
-    if let Some(entry) = 获取服务器池().get(&server_handle) {
+    if let Some(entry) = get_server_pool().get(&server_handle) {
         match entry.set_nonblocking(nonblocking != 0) {
             Ok(_) => 0,
             Err(_) => -1,
@@ -511,16 +510,16 @@ use std::net::UdpSocket;
 // &self，无需内层 Mutex——取用时克隆 Arc、立刻释放池锁，阻塞 IO 全在锁外做。
 // 否则（旧实现）一个套接字阻塞在 recv_from 会攥着全局锁，冻结所有 UDP 操作，
 // 与 TCP 连接池「持 shard guard 做阻塞 IO」是同一类病（TCP 版已修，见上）。
-static UDP套接字池: OnceLock<Mutex<HashMap<i64, Arc<UdpSocket>>>> = OnceLock::new();
+static UDP_SOCKET_POOL: OnceLock<Mutex<HashMap<i64, Arc<UdpSocket>>>> = OnceLock::new();
 
 #[allow(non_snake_case)]
-fn 获取UDP池() -> &'static Mutex<HashMap<i64, Arc<UdpSocket>>> {
-    UDP套接字池.get_or_init(|| Mutex::new(HashMap::new()))
+fn get_udp_pool() -> &'static Mutex<HashMap<i64, Arc<UdpSocket>>> {
+    UDP_SOCKET_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 取出句柄对应的套接字克隆（Arc），池锁只握住查表这一瞬间。
-fn 取UDP(handle: i64) -> Option<Arc<UdpSocket>> {
-    获取UDP池()
+fn get_udp(handle: i64) -> Option<Arc<UdpSocket>> {
+    get_udp_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&handle)
@@ -541,8 +540,8 @@ pub extern "C" fn qi_network_udp_bind(host: *const c_char, port: u16) -> i64 {
 
         match UdpSocket::bind(&地址) {
             Ok(socket) => {
-                let 句柄 = 下一个句柄();
-                获取UDP池()
+                let 句柄 = next_handle();
+                get_udp_pool()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(句柄, Arc::new(socket));
@@ -572,7 +571,7 @@ pub extern "C" fn qi_network_udp_send_string(
         let 目标地址 = format!("{}:{}", 目标主机, port);
 
         // 克隆 Arc 即放池锁，send_to 在锁外做
-        let Some(socket) = 取UDP(handle) else {
+        let Some(socket) = get_udp(handle) else {
             return -1;
         };
         match socket.send_to(消息.as_bytes(), &目标地址) {
@@ -601,7 +600,7 @@ pub extern "C" fn qi_network_udp_send_to(
         let 目标地址 = format!("{}:{}", 目标主机, port);
 
         // 克隆 Arc 即放池锁，send_to 在锁外做
-        let Some(socket) = 取UDP(handle) else {
+        let Some(socket) = get_udp(handle) else {
             return -1;
         };
         let 数据 = std::slice::from_raw_parts(data, data_size as usize);
@@ -629,7 +628,7 @@ pub extern "C" fn qi_network_udp_recv_from(
 
     // 关键路径：recv_from 是阻塞调用，必须在池锁外做——克隆 Arc 即放锁。
     // 旧实现持全局锁阻塞等包，会把所有 UDP 操作（含 close/set_timeout）一起冻住。
-    let Some(socket) = 取UDP(handle) else {
+    let Some(socket) = get_udp(handle) else {
         return -1;
     };
     let 缓冲区 = unsafe { std::slice::from_raw_parts_mut(buffer, buffer_size as usize) };
@@ -664,7 +663,7 @@ pub extern "C" fn qi_network_udp_recv_string(handle: i64, buffer_size: i64) -> *
 
     let mut 缓冲区 = vec![0u8; buffer_size as usize];
     // 阻塞 recv 在池锁外做（克隆 Arc 即放锁）
-    if let Some(socket) = 取UDP(handle) {
+    if let Some(socket) = get_udp(handle) {
         match socket.recv_from(&mut 缓冲区) {
             Ok((size, _sender_addr)) => {
                 if size > 0 {
@@ -686,7 +685,7 @@ pub extern "C" fn qi_network_udp_recv_string(handle: i64, buffer_size: i64) -> *
 pub extern "C" fn qi_network_udp_close(handle: i64) -> i64 {
     // 从池里摘掉即认为关闭；若别的线程正阻塞在 recv（持有 Arc 克隆），
     // 套接字随其调用返回后自然释放——语义与 TCP 池修复一致。
-    let 有 = 获取UDP池()
+    let 有 = get_udp_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&handle)
@@ -702,7 +701,7 @@ pub extern "C" fn qi_network_udp_close(handle: i64) -> i64 {
 /// 返回 1 成功，0 失败
 #[no_mangle]
 pub extern "C" fn qi_network_udp_set_timeout(handle: i64, timeout_ms: i64) -> i64 {
-    let Some(socket) = 取UDP(handle) else {
+    let Some(socket) = get_udp(handle) else {
         return 0;
     };
     let 超时 = if timeout_ms > 0 {
@@ -724,7 +723,7 @@ pub extern "C" fn qi_network_udp_set_timeout(handle: i64, timeout_ms: i64) -> i6
 /// 返回 1 成功，0 失败
 #[no_mangle]
 pub extern "C" fn qi_network_udp_set_broadcast(handle: i64, enable: i32) -> i64 {
-    let Some(socket) = 取UDP(handle) else {
+    let Some(socket) = get_udp(handle) else {
         return 0;
     };
     match socket.set_broadcast(enable != 0) {
@@ -742,7 +741,7 @@ mod tests {
         let handle = qi_network_udp_bind(host.as_ptr(), 0);
         assert!(handle > 0, "failed to bind OS-assigned UDP port");
 
-        let port = 取UDP(handle)
+        let port = get_udp(handle)
             .and_then(|socket| socket.local_addr().ok())
             .map(|address| address.port())
             .unwrap_or_else(|| {
@@ -755,7 +754,7 @@ mod tests {
     #[test]
     fn test_network_init() {
         qi_network_init();
-        assert!(全局网络接口.get().is_some());
+        assert!(GLOBAL_NET_IFACE.get().is_some());
     }
 
     #[test]
@@ -862,7 +861,7 @@ mod tests {
 // 这版的目的：证明 M:N 在简单 HTTP 上能拿到大幅提升。
 
 // 复用 async_runtime 模块里的全局 tokio runtime
-use crate::async_runtime::ffi::全局异步运行时 as 异步运行时;
+use crate::async_runtime::ffi::global_async_runtime as 异步运行时;
 
 // Qi 把函数值统一包成 closure 对象传过来：
 //   offset 0..8  : trampoline 函数指针
@@ -911,7 +910,7 @@ pub extern "C" fn qi_runtime_async_serve(
     app_ptr: *const c_void,
 ) -> i64 {
     // 把 listener 从同步池里取出来 —— tokio 要 owning std listener。
-    let listener_arc = match 获取服务器池().remove(&server_handle) {
+    let listener_arc = match get_server_pool().remove(&server_handle) {
         Some((_, arc)) => arc,
         None => return -1,
     };
@@ -950,7 +949,7 @@ pub extern "C" fn qi_runtime_async_serve(
                         Err(_) => break,
                     }
                 }
-                _ = 关闭信号_watcher() => break,
+                _ = close_signal_watcher() => break,
             }
         }
     });
@@ -959,7 +958,7 @@ pub extern "C" fn qi_runtime_async_serve(
 }
 
 /// 异步关闭信号 watcher：100ms 周期轮询关闭标志。
-async fn 关闭信号_watcher() {
+async fn close_signal_watcher() {
     loop {
         if crate::stdlib::signal_ffi::qi_signal_should_shutdown() != 0 {
             return;
@@ -1453,7 +1452,7 @@ pub extern "C" fn qi_network_async_tcp_listen(
         match tokio::net::TcpListener::bind(&addr).await {
             Ok(listener) => {
                 // 登记 raw socket 到信号关停名单（跟 std listener 一样的 SIGINT 处理）
-                let raw_fd = 原始套接字(&listener);
+                let raw_fd = raw_socket_fd(&listener);
                 crate::stdlib::signal_ffi::qi_signal_register_listener_fd(raw_fd);
                 let handle = next_listener_handle();
                 tokio_listener_pool().insert(handle, std::sync::Arc::new(listener));
@@ -1515,9 +1514,7 @@ pub extern "C" fn qi_network_async_tcp_accept(
 pub extern "C" fn qi_network_async_tcp_listener_close(server_handle: i64) -> i64 {
     match tokio_listener_pool().remove(&server_handle) {
         Some((_, listener)) => {
-            crate::stdlib::signal_ffi::qi_signal_unregister_listener_fd(原始套接字(
-                &*listener,
-            ));
+            crate::stdlib::signal_ffi::qi_signal_unregister_listener_fd(raw_socket_fd(&*listener));
             1
         }
         None => 0,

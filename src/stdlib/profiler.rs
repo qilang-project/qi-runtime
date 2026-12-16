@@ -273,7 +273,7 @@ mod tests {
     use std::ffi::CString;
 
     #[test]
-    fn 基础_累计与调用次数() {
+    fn test_basic_accum_and_count() {
         let _session = test_session();
         let n = CString::new("测试函数A").unwrap();
         let p = n.as_ptr();
@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn 递归_只在最外层累计() {
+    fn test_recursion_outermost_only() {
         let _session = test_session();
         let n = CString::new("测试递归B").unwrap();
         let p = n.as_ptr();
@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn 并发名称与测试会话互不污染() {
+    fn test_concurrent_names_isolated() {
         let a = CString::new("并发函数A").unwrap();
         let b = CString::new("并发函数B").unwrap();
         let a_key = a.as_ptr() as usize;

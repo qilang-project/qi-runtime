@@ -28,20 +28,20 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
 /// 进程级共享的客户端配置（根证书解析一次就够，每连接重建是纯浪费）
-static 客户配置: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
-fn 装默认加密提供者() {
-    static 装过: OnceLock<()> = OnceLock::new();
-    装过.get_or_init(|| {
+fn install_default_crypto_provider() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
         // 装不上多半是别处已经装过（reqwest 也用 rustls），忽略即可
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
 
-fn 取客户配置() -> Arc<ClientConfig> {
-    客户配置
+fn get_client_config() -> Arc<ClientConfig> {
+    CLIENT_CONFIG
         .get_or_init(|| {
-            装默认加密提供者();
+            install_default_crypto_provider();
             // 用编进二进制的 Mozilla 根证书，不读系统钥匙串：
             // 交叉编译出来的 Linux 二进制要能在任何机器上直接跑，
             // 依赖系统证书库会在最小化容器里悄悄失败。
@@ -65,8 +65,8 @@ fn 取客户配置() -> Arc<ClientConfig> {
 /// TLS 失败。所以这里把和 TLS 客户流同一份配置（ring + 编进去的 Mozilla 根证书 +
 /// QI_TLS_CA_FILE/SSL_CERT_FILE 额外根）交给 reqwest，行为与 0.12 时一致。
 /// ALPN 要自己设：预配置的 ClientConfig reqwest 不会再动，不设就协商不出 h2。
-pub(crate) fn http客户端() -> reqwest::blocking::ClientBuilder {
-    let mut 配置 = (*取客户配置()).clone();
+pub(crate) fn build_http_client() -> reqwest::blocking::ClientBuilder {
+    let mut 配置 = (*get_client_config()).clone();
     配置.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     reqwest::blocking::Client::builder().tls_backend_preconfigured(配置)
 }
@@ -109,15 +109,15 @@ fn add_extra_roots(roots: &mut RootCertStore) {
     }
 }
 
-pub struct TLS客户流 {
+pub struct TlsClientStream {
     socket: TcpStream,
     conn: Mutex<ClientConnection>,
 }
 
-impl TLS客户流 {
+impl TlsClientStream {
     /// 在已连上的 TCP 上完成 TLS 握手。域名用于 SNI 与证书校验。
-    pub fn 握手(socket: TcpStream, 域名: &str) -> Result<Self, std::io::Error> {
-        Self::handshake_with(socket, 域名, 取客户配置())
+    pub fn handshake(socket: TcpStream, 域名: &str) -> Result<Self, std::io::Error> {
+        Self::handshake_with(socket, 域名, get_client_config())
     }
 
     fn handshake_with(
@@ -148,7 +148,7 @@ impl TLS客户流 {
     /// 只收到半条时解不出任何明文。调用方必须继续泵（在自己的截止时间内），
     /// 把 Ok(0) 当成「超时/无数据」会让大帧永远读不出来：小帧一次读完记录
     /// 所以看着正常，几十 KB 的帧必然中途「读断」。
-    pub fn 泵(
+    pub fn pump(
         &self, 出: &mut Vec<u8>, 超时: Option<Duration>
     ) -> Result<usize, std::io::Error> {
         let mut 密文 = [0u8; 16384];
@@ -205,7 +205,7 @@ impl TLS客户流 {
     }
 
     /// 加密并发送。持锁很短，且不阻塞在读上。
-    pub fn 发送(&self, 数据: &[u8]) -> Result<(), std::io::Error> {
+    pub fn send(&self, 数据: &[u8]) -> Result<(), std::io::Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // ⚠ 不能一把 write_all：rustls 的明文发送缓冲有上限（默认 64 KiB），
         // 满了 write 就收下 0 字节，write_all 随即报 WriteZero —— 小帧没事，
@@ -231,7 +231,7 @@ impl TLS客户流 {
     }
 
     /// 关闭：先发 close_notify 让对端知道是正常收尾，再断 TCP。
-    pub fn 关闭(&self) {
+    pub fn close(&self) {
         if let Ok(mut conn) = self.conn.lock() {
             conn.send_close_notify();
             while conn.wants_write() {
@@ -257,7 +257,7 @@ mod tests {
     /// wss 上大帧整帧发不出去（小帧一直正常，所以只有大文本/音频才炸）。
     #[test]
     fn send_larger_than_plaintext_buffer() {
-        装默认加密提供者();
+        install_default_crypto_provider();
         let certs: Vec<_> = rustls_pemfile::certs(&mut LEAF.as_bytes())
             .collect::<Result<_, _>>()
             .unwrap();
@@ -295,14 +295,14 @@ mod tests {
                 .with_no_client_auth(),
         );
         let sock = TcpStream::connect(addr).unwrap();
-        let client = TLS客户流::handshake_with(sock, "localhost", config).unwrap();
+        let client = TlsClientStream::handshake_with(sock, "localhost", config).unwrap();
         let data: Vec<u8> = (0..N).map(|i| (i % 251) as u8).collect();
-        client.发送(&data).expect("大于 64 KiB 的一次发送不该失败");
+        client.send(&data).expect("大于 64 KiB 的一次发送不该失败");
 
         let mut got = Vec::new();
         while got.len() < N {
             client
-                .泵(&mut got, Some(Duration::from_secs(10)))
+                .pump(&mut got, Some(Duration::from_secs(10)))
                 .expect("回读失败");
         }
         assert_eq!(got, data);

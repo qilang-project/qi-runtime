@@ -32,7 +32,7 @@ include!("database/pool.rs");
 include!("database/handle.rs");
 
 lazy_static::lazy_static! {
-    static ref CONNECTIONS: Mutex<HashMap<i64, Arc<连接句柄>>> =
+    static ref CONNECTIONS: Mutex<HashMap<i64, Arc<ConnHandle>>> =
         Mutex::new(HashMap::new());
     static ref TRANSACTIONS: Mutex<HashMap<i64, i64>> = Mutex::new(HashMap::new());
     static ref NEXT_CONNECTION_ID: Mutex<i64> = Mutex::new(1);
@@ -46,11 +46,11 @@ fn next_id(counter: &Mutex<i64>) -> i64 {
     id
 }
 
-fn connection(conn_id: i64) -> Option<Arc<连接句柄>> {
+fn connection(conn_id: i64) -> Option<Arc<ConnHandle>> {
     CONNECTIONS.lock().unwrap().get(&conn_id).cloned()
 }
 
-fn transaction(tx_id: i64) -> Option<Arc<连接句柄>> {
+fn transaction(tx_id: i64) -> Option<Arc<ConnHandle>> {
     let conn_id = *TRANSACTIONS.lock().unwrap().get(&tx_id)?;
     connection(conn_id)
 }
@@ -95,7 +95,7 @@ fn write_failure(message: impl Into<String>, code: i32) -> JsonValue {
     })
 }
 
-fn write_result_json(result: Result<(usize, i64), 数据库错误>) -> *mut c_char {
+fn write_result_json(result: Result<(usize, i64), DbError>) -> *mut c_char {
     let value = match result {
         Ok((rows, last_insert_id)) => write_success(rows, last_insert_id),
         Err(错误) => write_failure(错误.消息, 错误.错误码),
@@ -103,7 +103,7 @@ fn write_result_json(result: Result<(usize, i64), 数据库错误>) -> *mut c_ch
     c_string(value.to_string())
 }
 
-fn parse_params(params_json: &str) -> Result<Vec<参数值>, String> {
+fn parse_params(params_json: &str) -> Result<Vec<ParamValue>, String> {
     let value: JsonValue =
         serde_json::from_str(params_json).map_err(|error| format!("参数 JSON 无效: {error}"))?;
     let values = value
@@ -113,18 +113,18 @@ fn parse_params(params_json: &str) -> Result<Vec<参数值>, String> {
     values
         .iter()
         .map(|value| match value {
-            JsonValue::Null => Ok(参数值::空),
-            JsonValue::Bool(value) => Ok(参数值::布尔(*value)),
+            JsonValue::Null => Ok(ParamValue::空),
+            JsonValue::Bool(value) => Ok(ParamValue::布尔(*value)),
             JsonValue::Number(value) => {
                 if let Some(integer) = value.as_i64() {
-                    Ok(参数值::整数(integer))
+                    Ok(ParamValue::整数(integer))
                 } else if let Some(float) = value.as_f64() {
-                    Ok(参数值::浮点(float))
+                    Ok(ParamValue::浮点(float))
                 } else {
                     Err("参数数字超出支持范围".to_string())
                 }
             }
-            JsonValue::String(value) => Ok(参数值::文本(value.clone())),
+            JsonValue::String(value) => Ok(ParamValue::文本(value.clone())),
             JsonValue::Array(_) | JsonValue::Object(_) => {
                 Err("参数只支持空值、布尔、整数、浮点和文本".to_string())
             }
@@ -152,7 +152,7 @@ pub extern "C" fn qi_db_connect(path: *const c_char) -> i64 {
         return -1;
     };
 
-    match 连接句柄::打开(path.as_ref()) {
+    match ConnHandle::open(path.as_ref()) {
         Ok(句柄) => {
             let id = next_id(&NEXT_CONNECTION_ID);
             CONNECTIONS.lock().unwrap().insert(id, Arc::new(句柄));
@@ -172,7 +172,7 @@ pub extern "C" fn qi_db_execute(conn_id: i64, sql: *const c_char) -> i64 {
         return -1;
     };
     句柄
-        .执行(sql.as_ref())
+        .exec(sql.as_ref())
         .map(|rows| rows as i64)
         .unwrap_or(-1)
 }
@@ -197,7 +197,7 @@ pub extern "C" fn qi_db_execute_params(
     let Some(句柄) = connection(conn_id) else {
         return c_string(write_failure("数据库连接无效", -1).to_string());
     };
-    write_result_json(句柄.执行参数(sql.as_ref(), &params))
+    write_result_json(句柄.exec_params(sql.as_ref(), &params))
 }
 
 /// 查询 SQL（旧 API，保留兼容）
@@ -210,7 +210,7 @@ pub extern "C" fn qi_db_query(conn_id: i64, sql: *const c_char) -> *mut c_char {
         return std::ptr::null_mut();
     };
     句柄
-        .查询(sql.as_ref())
+        .query(sql.as_ref())
         .map(c_string)
         .unwrap_or(std::ptr::null_mut())
 }
@@ -235,7 +235,7 @@ pub extern "C" fn qi_db_query_params(
         return std::ptr::null_mut();
     };
     句柄
-        .查询参数(sql.as_ref(), &params)
+        .query_params(sql.as_ref(), &params)
         .map(c_string)
         .unwrap_or(std::ptr::null_mut())
 }
@@ -247,7 +247,7 @@ pub extern "C" fn qi_db_close(conn_id: i64) -> i64 {
     let Some(句柄) = 句柄 else {
         return -1;
     };
-    let 已废事务 = 句柄.关闭();
+    let 已废事务 = 句柄.close();
     if !已废事务.is_empty() {
         let mut 事务表 = TRANSACTIONS.lock().unwrap();
         for tx_id in 已废事务 {
@@ -277,7 +277,7 @@ pub extern "C" fn qi_db_backend(handle: i64) -> *mut c_char {
             None => return c_string(String::new()),
         },
     };
-    c_string(句柄.名称())
+    c_string(句柄.name())
 }
 
 /// 最后插入的自增主键。三家的取法不同（rowid / lastval() / LAST_INSERT_ID()），
@@ -292,7 +292,7 @@ pub extern "C" fn qi_db_last_insert_id(conn_id: i64) -> i64 {
     let Some(句柄) = connection(conn_id) else {
         return -1;
     };
-    句柄.最后插入id()
+    句柄.last_insert_id()
 }
 
 /// 开始连接级事务（旧 API，保留兼容）。
@@ -301,7 +301,7 @@ pub extern "C" fn qi_db_begin_transaction(conn_id: i64) -> i64 {
     let Some(句柄) = connection(conn_id) else {
         return -1;
     };
-    if 句柄.开始连接级事务().is_err() {
+    if 句柄.begin_conn_tx().is_err() {
         return -1;
     }
     0
@@ -313,7 +313,7 @@ pub extern "C" fn qi_db_commit(conn_id: i64) -> i64 {
     let Some(句柄) = connection(conn_id) else {
         return -1;
     };
-    if 句柄.结束连接级事务(事务动作::提交).is_err() {
+    if 句柄.end_conn_tx(TxAction::提交).is_err() {
         return -1;
     }
     0
@@ -325,7 +325,7 @@ pub extern "C" fn qi_db_rollback(conn_id: i64) -> i64 {
     let Some(句柄) = connection(conn_id) else {
         return -1;
     };
-    if 句柄.结束连接级事务(事务动作::回滚).is_err() {
+    if 句柄.end_conn_tx(TxAction::回滚).is_err() {
         return -1;
     }
     0
@@ -339,7 +339,7 @@ pub extern "C" fn qi_db_transaction_open(conn_id: i64) -> i64 {
     };
     // 事务号先分配再开事务：池后端要用它当独占连接的键。失败只是浪费一个号。
     let tx_id = next_id(&NEXT_TRANSACTION_ID);
-    if 句柄.开启事务(tx_id).is_err() {
+    if 句柄.begin_tx(tx_id).is_err() {
         return -1;
     }
     TRANSACTIONS.lock().unwrap().insert(tx_id, conn_id);
@@ -366,7 +366,7 @@ pub extern "C" fn qi_db_transaction_execute_params(
     let Some(句柄) = transaction(tx_id) else {
         return c_string(write_failure("事务句柄无效", -1).to_string());
     };
-    write_result_json(句柄.事务执行参数(tx_id, sql.as_ref(), &params))
+    write_result_json(句柄.tx_exec_params(tx_id, sql.as_ref(), &params))
 }
 
 /// 在独占事务中参数化查询。
@@ -389,16 +389,16 @@ pub extern "C" fn qi_db_transaction_query_params(
         return std::ptr::null_mut();
     };
     句柄
-        .事务查询参数(tx_id, sql.as_ref(), &params)
+        .tx_query_params(tx_id, sql.as_ref(), &params)
         .map(c_string)
         .unwrap_or(std::ptr::null_mut())
 }
 
-fn finish_transaction(tx_id: i64, 动作: 事务动作) -> i32 {
+fn finish_transaction(tx_id: i64, 动作: TxAction) -> i32 {
     let Some(句柄) = transaction(tx_id) else {
         return -1;
     };
-    if 句柄.结束事务(tx_id, 动作).is_err() {
+    if 句柄.end_tx(tx_id, 动作).is_err() {
         return -1;
     }
     TRANSACTIONS.lock().unwrap().remove(&tx_id);
@@ -407,12 +407,12 @@ fn finish_transaction(tx_id: i64, 动作: 事务动作) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn qi_db_transaction_commit(tx_id: i64) -> i64 {
-    finish_transaction(tx_id, 事务动作::提交) as i64
+    finish_transaction(tx_id, TxAction::提交) as i64
 }
 
 #[no_mangle]
 pub extern "C" fn qi_db_transaction_rollback(tx_id: i64) -> i64 {
-    finish_transaction(tx_id, 事务动作::回滚) as i64
+    finish_transaction(tx_id, TxAction::回滚) as i64
 }
 
 /// 释放字符串
@@ -540,7 +540,7 @@ mod tests {
 
     /// 裸路径不带 scheme —— 12+ 个现有应用都这么写，必须仍然落到 SQLite。
     #[test]
-    fn 裸路径与sqlite前缀都落到sqlite后端() {
+    fn test_bare_path_and_sqlite_prefix() {
         let conn_id = qi_db_connect(text(":memory:").as_ptr());
         assert!(conn_id > 0);
         assert_eq!(unsafe { take_string(qi_db_backend(conn_id)) }, "sqlite");
@@ -562,13 +562,13 @@ mod tests {
     }
 
     #[test]
-    fn 最后插入id与后端名对无效句柄不崩() {
+    fn test_invalid_handle_last_id_and_backend() {
         assert_eq!(qi_db_last_insert_id(-99), -1);
         assert_eq!(unsafe { take_string(qi_db_backend(-99)) }, "");
     }
 
     #[test]
-    fn 最后插入id跟随插入递增() {
+    fn test_last_insert_id_increments() {
         let conn_id = qi_db_connect(text(":memory:").as_ptr());
         qi_db_execute(
             conn_id,
@@ -588,7 +588,7 @@ mod tests {
 
     /// 未编入的后端要给出**明确报错**（连接失败），不能悄悄退回 SQLite 去建个文件。
     #[test]
-    fn 未知scheme不会被误当成文件路径() {
+    fn test_unknown_scheme_not_file_path() {
         // db-postgres / db-mysql 默认开着，这里连的是不存在的地址，必然失败；
         // 关键是它没有在当前目录建出一个名叫 "postgres://…" 的 SQLite 文件。
         let 连接串 = "postgres://qi:qi@127.0.0.1:1/不存在的库";
@@ -601,36 +601,37 @@ mod tests {
     /// 查询参数会直接拒连，漏一个就是「配了池参数反而连不上库」。
     #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
     #[test]
-    fn 池参数从连接串里摘干净且不误伤驱动参数() {
-        let (干净, 配置) =
-            拆池参数("postgres://qi:pw@h/db?pool_max=3&sslmode=disable&pool_timeout_ms=1200");
+    fn test_pool_params_stripped_cleanly() {
+        let (干净, 配置) = strip_pool_params(
+            "postgres://qi:pw@h/db?pool_max=3&sslmode=disable&pool_timeout_ms=1200",
+        );
         assert_eq!(干净, "postgres://qi:pw@h/db?sslmode=disable");
         assert_eq!(配置.最大连接数, 3);
         assert_eq!(配置.获取超时, std::time::Duration::from_millis(1200));
 
         // 只有池参数时，问号也要一起去掉 —— 留个空查询串照样会让驱动犯难
-        let (干净, _) = 拆池参数("mysql://qi:pw@h/db?pool_max=2");
+        let (干净, _) = strip_pool_params("mysql://qi:pw@h/db?pool_max=2");
         assert_eq!(干净, "mysql://qi:pw@h/db");
 
         // 没有查询串就原样透传（12+ 个应用的连接串长这样）
-        let (干净, 配置) = 拆池参数("postgres://qi:pw@h/db");
+        let (干净, 配置) = strip_pool_params("postgres://qi:pw@h/db");
         assert_eq!(干净, "postgres://qi:pw@h/db");
         assert_eq!(配置.最大连接数, 8);
 
         // 写坏的池参数退回默认值：不该因为多打了个字母就整个应用连不上库
-        let (_, 配置) = 拆池参数("postgres://h/db?pool_max=八条");
+        let (_, 配置) = strip_pool_params("postgres://h/db?pool_max=八条");
         assert_eq!(配置.最大连接数, 8);
     }
 
     /// 只有网络后端进池。裸路径 / sqlite:// 必须留在单连接那条路上。
     #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
     #[test]
-    fn 只有网络连接串才进池() {
-        assert!(是网络连接串("postgres://h/db"));
-        assert!(是网络连接串("POSTGRESQL://h/db"));
-        assert!(是网络连接串("mysql://h/db"));
-        assert!(!是网络连接串("绘本.db"));
-        assert!(!是网络连接串(":memory:"));
-        assert!(!是网络连接串("sqlite:///tmp/a.db"));
+    fn test_only_network_dsn_pooled() {
+        assert!(is_network_dsn("postgres://h/db"));
+        assert!(is_network_dsn("POSTGRESQL://h/db"));
+        assert!(is_network_dsn("mysql://h/db"));
+        assert!(!is_network_dsn("绘本.db"));
+        assert!(!is_network_dsn(":memory:"));
+        assert!(!is_network_dsn("sqlite:///tmp/a.db"));
     }
 }

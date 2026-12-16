@@ -20,18 +20,18 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use super::rc_obj::qi_obj_alloc;
-use super::vector::向量;
+use super::vector::Vector;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 防御长度上限：长度头超出此值视为坏指针/类型混淆（不是浮点数组）。
-const 最大长度: i64 = 1 << 32;
+const MAX_LEN: i64 = 1 << 32;
 
 /// 一次性防御日志（进程级，首次异常入参提示后静默）。
-static 已警告: AtomicBool = AtomicBool::new(false);
+static WARNED: AtomicBool = AtomicBool::new(false);
 
 #[cold]
-fn 防御警告(msg: &str) {
-    if !已警告.swap(true, Ordering::Relaxed) {
+fn warn_once(msg: &str) {
+    if !WARNED.swap(true, Ordering::Relaxed) {
         eprintln!(
             "[qi-vector] {}（后续同类情况将静默处理，不再重复警告）",
             msg
@@ -40,12 +40,12 @@ fn 防御警告(msg: &str) {
 }
 
 /// 按 Qi 数组布局借用读一个 f64 切片。空指针 / 长度头异常 → None。
-unsafe fn 读浮点数组<'a>(p: *const u8) -> Option<&'a [f64]> {
+unsafe fn read_float_array<'a>(p: *const u8) -> Option<&'a [f64]> {
     if p.is_null() {
         return None;
     }
     let len = *(p as *const i64);
-    if !(0..=最大长度).contains(&len) {
+    if !(0..=MAX_LEN).contains(&len) {
         return None;
     }
     Some(std::slice::from_raw_parts(
@@ -55,7 +55,7 @@ unsafe fn 读浮点数组<'a>(p: *const u8) -> Option<&'a [f64]> {
 }
 
 /// 按 Qi 数组布局分配返回数组（qi_obj_alloc：RC header + 长度头 + 元素）。
-fn 新建返回数组(元素: &[f64]) -> *mut u8 {
+fn alloc_return_array(元素: &[f64]) -> *mut u8 {
     let n = 元素.len();
     // (n+1) 槽：0 号长度头，其余元素，每槽 8 字节（与 codegen 数组字面量同构）
     let p = qi_obj_alloc(((n + 1) * 8) as i64);
@@ -71,40 +71,40 @@ fn 新建返回数组(元素: &[f64]) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn qi_vector_dot(a: *const u8, b: *const u8) -> f64 {
     unsafe {
-        let (甲, 乙) = match (读浮点数组(a), 读浮点数组(b)) {
+        let (甲, 乙) = match (read_float_array(a), read_float_array(b)) {
             (Some(x), Some(y)) => (x, y),
             _ => {
-                防御警告("点积: 无效数组指针，返回 0.0");
+                warn_once("点积: 无效数组指针，返回 0.0");
                 return 0.0;
             }
         };
-        match 向量::从数组(甲).点积(&向量::从数组(乙)) {
+        match Vector::from_slice(甲).dot(&Vector::from_slice(乙)) {
             Ok(v) => v,
             Err(_) => {
-                防御警告("点积: 向量维度不匹配，返回 0.0");
+                warn_once("点积: 向量维度不匹配，返回 0.0");
                 0.0
             }
         }
     }
 }
 
-/// 向量加法：`向量.加(数组, 数组) : 数组`（返回新数组，rc=1 交出）。
+/// 向量加法：`向量.add(数组, 数组) : 数组`（返回新数组，rc=1 交出）。
 /// 空指针 / 维度不匹配 → 零长度数组（一次性防御日志）。
 #[no_mangle]
 pub extern "C" fn qi_vector_add(a: *const u8, b: *const u8) -> *mut u8 {
     unsafe {
-        let (甲, 乙) = match (读浮点数组(a), 读浮点数组(b)) {
+        let (甲, 乙) = match (read_float_array(a), read_float_array(b)) {
             (Some(x), Some(y)) => (x, y),
             _ => {
-                防御警告("加: 无效数组指针，返回空数组");
-                return 新建返回数组(&[]);
+                warn_once("加: 无效数组指针，返回空数组");
+                return alloc_return_array(&[]);
             }
         };
-        match 向量::从数组(甲).加(&向量::从数组(乙)) {
-            Ok(v) => 新建返回数组(&v.元素),
+        match Vector::from_slice(甲).add(&Vector::from_slice(乙)) {
+            Ok(v) => alloc_return_array(&v.元素),
             Err(_) => {
-                防御警告("加: 向量维度不匹配，返回空数组");
-                新建返回数组(&[])
+                warn_once("加: 向量维度不匹配，返回空数组");
+                alloc_return_array(&[])
             }
         }
     }
@@ -114,10 +114,10 @@ pub extern "C" fn qi_vector_add(a: *const u8, b: *const u8) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn qi_vector_magnitude(a: *const u8) -> f64 {
     unsafe {
-        match 读浮点数组(a) {
-            Some(x) => 向量::从数组(x).长度(),
+        match read_float_array(a) {
+            Some(x) => Vector::from_slice(x).norm(),
             None => {
-                防御警告("长度: 无效数组指针，返回 0.0");
+                warn_once("长度: 无效数组指针，返回 0.0");
                 0.0
             }
         }
@@ -129,18 +129,18 @@ pub extern "C" fn qi_vector_magnitude(a: *const u8) -> f64 {
 #[no_mangle]
 pub extern "C" fn qi_vector_normalize(a: *const u8) -> *mut u8 {
     unsafe {
-        let 甲 = match 读浮点数组(a) {
+        let 甲 = match read_float_array(a) {
             Some(x) => x,
             None => {
-                防御警告("归一化: 无效数组指针，返回空数组");
-                return 新建返回数组(&[]);
+                warn_once("归一化: 无效数组指针，返回空数组");
+                return alloc_return_array(&[]);
             }
         };
-        match 向量::从数组(甲).归一化() {
-            Ok(v) => 新建返回数组(&v.元素),
+        match Vector::from_slice(甲).normalize() {
+            Ok(v) => alloc_return_array(&v.元素),
             Err(_) => {
-                防御警告("归一化: 零向量，返回同长度零向量");
-                新建返回数组(&vec![0.0; 甲.len()])
+                warn_once("归一化: 零向量，返回同长度零向量");
+                alloc_return_array(&vec![0.0; 甲.len()])
             }
         }
     }
@@ -150,11 +150,11 @@ pub extern "C" fn qi_vector_normalize(a: *const u8) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn qi_vector_scale(a: *const u8, 标量: f64) -> *mut u8 {
     unsafe {
-        match 读浮点数组(a) {
-            Some(x) => 新建返回数组(&向量::从数组(x).数乘(标量).元素),
+        match read_float_array(a) {
+            Some(x) => alloc_return_array(&Vector::from_slice(x).scale(标量).元素),
             None => {
-                防御警告("数乘: 无效数组指针，返回空数组");
-                新建返回数组(&[])
+                warn_once("数乘: 无效数组指针，返回空数组");
+                alloc_return_array(&[])
             }
         }
     }
@@ -165,27 +165,27 @@ pub extern "C" fn qi_vector_scale(a: *const u8, 标量: f64) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn qi_vector_cosine_similarity(a: *const u8, b: *const u8) -> f64 {
     unsafe {
-        let (甲, 乙) = match (读浮点数组(a), 读浮点数组(b)) {
+        let (甲, 乙) = match (read_float_array(a), read_float_array(b)) {
             (Some(x), Some(y)) => (x, y),
             _ => {
-                防御警告("余弦相似度: 无效数组指针，返回 0.0");
+                warn_once("余弦相似度: 无效数组指针，返回 0.0");
                 return 0.0;
             }
         };
-        let (v1, v2) = (向量::从数组(甲), 向量::从数组(乙));
-        let 点积 = match v1.点积(&v2) {
+        let (v1, v2) = (Vector::from_slice(甲), Vector::from_slice(乙));
+        let dot = match v1.dot(&v2) {
             Ok(v) => v,
             Err(_) => {
-                防御警告("余弦相似度: 向量维度不匹配，返回 0.0");
+                warn_once("余弦相似度: 向量维度不匹配，返回 0.0");
                 return 0.0;
             }
         };
-        let 模积 = v1.长度() * v2.长度();
+        let 模积 = v1.norm() * v2.norm();
         if 模积 == 0.0 {
-            防御警告("余弦相似度: 含零向量，返回 0.0");
+            warn_once("余弦相似度: 含零向量，返回 0.0");
             return 0.0;
         }
-        点积 / 模积
+        dot / 模积
     }
 }
 
@@ -195,20 +195,20 @@ mod tests {
     use crate::stdlib::rc_obj::{qi_obj_dec, qi_obj_free};
 
     /// 按 Qi 数组布局造一个测试数组（[len][f64 位模式...]）。
-    fn qi数组(vals: &[f64]) -> Vec<i64> {
+    fn make_qi_array(vals: &[f64]) -> Vec<i64> {
         let mut v = vec![vals.len() as i64];
         v.extend(vals.iter().map(|f| f.to_bits() as i64));
         v
     }
 
-    fn 指针(buf: &[i64]) -> *const u8 {
+    fn ptr(buf: &[i64]) -> *const u8 {
         buf.as_ptr() as *const u8
     }
 
     /// 读返回数组内容并按 RC 约定释放（rc=1 交出 → dec 到 0 后 free）。
-    fn 取回并释放(p: *mut u8) -> Vec<f64> {
+    fn take_and_free(p: *mut u8) -> Vec<f64> {
         assert!(!p.is_null());
-        let out = unsafe { 读浮点数组(p).expect("返回数组布局非法").to_vec() };
+        let out = unsafe { read_float_array(p).expect("返回数组布局非法").to_vec() };
         assert_eq!(qi_obj_dec(p), 1, "返回数组必须 rc=1 交出");
         qi_obj_free(p);
         out
@@ -216,78 +216,78 @@ mod tests {
 
     #[test]
     fn dot_qi_layout() {
-        let a = qi数组(&[1.0, 2.0, 3.0]);
-        let b = qi数组(&[4.0, 5.0, 6.0]);
-        assert_eq!(qi_vector_dot(指针(&a), 指针(&b)), 32.0);
+        let a = make_qi_array(&[1.0, 2.0, 3.0]);
+        let b = make_qi_array(&[4.0, 5.0, 6.0]);
+        assert_eq!(qi_vector_dot(ptr(&a), ptr(&b)), 32.0);
     }
 
     #[test]
     fn dot_mismatch_returns_zero() {
-        let a = qi数组(&[1.0, 2.0]);
-        let b = qi数组(&[1.0, 2.0, 3.0]);
-        assert_eq!(qi_vector_dot(指针(&a), 指针(&b)), 0.0);
-        assert_eq!(qi_vector_dot(std::ptr::null(), 指针(&b)), 0.0);
+        let a = make_qi_array(&[1.0, 2.0]);
+        let b = make_qi_array(&[1.0, 2.0, 3.0]);
+        assert_eq!(qi_vector_dot(ptr(&a), ptr(&b)), 0.0);
+        assert_eq!(qi_vector_dot(std::ptr::null(), ptr(&b)), 0.0);
     }
 
     #[test]
     fn add_returns_new_rc_array() {
-        let a = qi数组(&[1.0, 2.0]);
-        let b = qi数组(&[3.0, 4.5]);
-        let out = 取回并释放(qi_vector_add(指针(&a), 指针(&b)));
+        let a = make_qi_array(&[1.0, 2.0]);
+        let b = make_qi_array(&[3.0, 4.5]);
+        let out = take_and_free(qi_vector_add(ptr(&a), ptr(&b)));
         assert_eq!(out, vec![4.0, 6.5]);
     }
 
     #[test]
     fn add_mismatch_returns_empty() {
-        let a = qi数组(&[1.0]);
-        let b = qi数组(&[1.0, 2.0]);
-        let out = 取回并释放(qi_vector_add(指针(&a), 指针(&b)));
+        let a = make_qi_array(&[1.0]);
+        let b = make_qi_array(&[1.0, 2.0]);
+        let out = take_and_free(qi_vector_add(ptr(&a), ptr(&b)));
         assert!(out.is_empty());
     }
 
     #[test]
     fn magnitude_3_4_5() {
-        let a = qi数组(&[3.0, 4.0]);
-        assert_eq!(qi_vector_magnitude(指针(&a)), 5.0);
+        let a = make_qi_array(&[3.0, 4.0]);
+        assert_eq!(qi_vector_magnitude(ptr(&a)), 5.0);
         assert_eq!(qi_vector_magnitude(std::ptr::null()), 0.0);
     }
 
     #[test]
     fn normalize_unit_length() {
-        let a = qi数组(&[3.0, 4.0]);
-        let out = 取回并释放(qi_vector_normalize(指针(&a)));
+        let a = make_qi_array(&[3.0, 4.0]);
+        let out = take_and_free(qi_vector_normalize(ptr(&a)));
         assert_eq!(out, vec![0.6, 0.8]);
         // 零向量 → 同长度零向量，不崩
-        let z = qi数组(&[0.0, 0.0, 0.0]);
-        let out = 取回并释放(qi_vector_normalize(指针(&z)));
+        let z = make_qi_array(&[0.0, 0.0, 0.0]);
+        let out = take_and_free(qi_vector_normalize(ptr(&z)));
         assert_eq!(out, vec![0.0, 0.0, 0.0]);
     }
 
     #[test]
     fn scale_by_scalar() {
-        let a = qi数组(&[1.5, -2.0, 0.0]);
-        let out = 取回并释放(qi_vector_scale(指针(&a), 2.0));
+        let a = make_qi_array(&[1.5, -2.0, 0.0]);
+        let out = take_and_free(qi_vector_scale(ptr(&a), 2.0));
         assert_eq!(out, vec![3.0, -4.0, 0.0]);
     }
 
     #[test]
     fn cosine_parallel_and_orthogonal() {
-        let a = qi数组(&[2.0, 0.0]);
-        let b = qi数组(&[7.5, 0.0]);
-        assert!((qi_vector_cosine_similarity(指针(&a), 指针(&b)) - 1.0).abs() < 1e-10);
-        let c = qi数组(&[0.0, 3.0]);
-        assert!(qi_vector_cosine_similarity(指针(&a), 指针(&c)).abs() < 1e-10);
+        let a = make_qi_array(&[2.0, 0.0]);
+        let b = make_qi_array(&[7.5, 0.0]);
+        assert!((qi_vector_cosine_similarity(ptr(&a), ptr(&b)) - 1.0).abs() < 1e-10);
+        let c = make_qi_array(&[0.0, 3.0]);
+        assert!(qi_vector_cosine_similarity(ptr(&a), ptr(&c)).abs() < 1e-10);
         // 零向量 → 0.0
-        let z = qi数组(&[0.0, 0.0]);
-        assert_eq!(qi_vector_cosine_similarity(指针(&a), 指针(&z)), 0.0);
+        let z = make_qi_array(&[0.0, 0.0]);
+        assert_eq!(qi_vector_cosine_similarity(ptr(&a), ptr(&z)), 0.0);
     }
 
     #[test]
     fn bogus_length_header_rejected() {
         // 长度头是垃圾（负数 / 天文数字）→ 按无效数组处理，不越界读
         let bad = vec![-3i64, 0, 0];
-        assert_eq!(qi_vector_magnitude(指针(&bad)), 0.0);
+        assert_eq!(qi_vector_magnitude(ptr(&bad)), 0.0);
         let bad2 = vec![i64::MAX, 0, 0];
-        assert_eq!(qi_vector_dot(指针(&bad2), 指针(&bad2)), 0.0);
+        assert_eq!(qi_vector_dot(ptr(&bad2), ptr(&bad2)), 0.0);
     }
 }

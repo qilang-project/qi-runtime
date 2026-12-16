@@ -26,7 +26,7 @@ static GC_STOP: AtomicBool = AtomicBool::new(false);
 static mut GC_THREAD: Option<std::thread::JoinHandle<()>> = None;
 
 /// 启动后台 GC 收集线程（幂等）。
-fn 启动后台回收() {
+fn start_bg_reaper() {
     unsafe {
         if GC_THREAD.is_some() {
             return;
@@ -83,7 +83,7 @@ fn 启动后台回收() {
 
 /// 停止后台 GC 线程并 join。必须在 RUNTIME.take() 之前调：
 /// 否则收集线程可能正持 RwLock 的读锁，take 掉 RwLock 是 UB。
-fn 停止后台回收() {
+fn stop_bg_reaper() {
     GC_STOP.store(true, Ordering::SeqCst);
     unsafe {
         if let Some(h) = GC_THREAD.take() {
@@ -112,7 +112,7 @@ pub extern "C" fn qi_runtime_initialize() -> c_int {
                 unsafe {
                     RUNTIME = Some(RwLock::new(runtime));
                 }
-                启动后台回收();
+                start_bg_reaper();
             }
             Err(e) => {
                 eprintln!("Runtime 创建失败: {}", e);
@@ -128,7 +128,7 @@ pub extern "C" fn qi_runtime_initialize() -> c_int {
 #[no_mangle]
 pub extern "C" fn qi_runtime_shutdown() -> c_int {
     qi_runtime_flush_stdout(); // 刷出所有线程未完的打印行
-    停止后台回收(); // 先停收集线程并 join，确保它不再持读锁，再安全 take 掉 RUNTIME
+    stop_bg_reaper(); // 先停收集线程并 join，确保它不再持读锁，再安全 take 掉 RUNTIME
     unsafe {
         if let Some(runtime_mutex) = RUNTIME.take() {
             if let Ok(mut runtime) = runtime_mutex.write() {
@@ -212,7 +212,7 @@ extern "C" fn print_flush_at_exit() {
 }
 
 /// 追加一段打印内容；`换行` 为真或内容含 '\n' 时整个缓冲一次 write_all 刷出。
-fn 行级打印段(args: std::fmt::Arguments<'_>, 换行: bool) {
+fn line_print_segment(args: std::fmt::Arguments<'_>, 换行: bool) {
     PRINT_ATEXIT_ONCE.call_once(|| unsafe {
         libc::atexit(print_flush_at_exit);
     });
@@ -272,7 +272,7 @@ pub extern "C" fn qi_runtime_print(s: *const c_char) -> c_int {
 
     unsafe {
         if let Ok(rust_str) = CStr::from_ptr(s).to_str() {
-            行级打印段(format_args!("{}", rust_str), false);
+            line_print_segment(format_args!("{}", rust_str), false);
 
             if let Some(runtime_mutex) = RUNTIME.as_ref() {
                 if let Ok(runtime) = runtime_mutex.read() {
@@ -296,7 +296,7 @@ pub extern "C" fn qi_runtime_println(s: *const c_char) -> c_int {
 
     unsafe {
         if let Ok(rust_str) = CStr::from_ptr(s).to_str() {
-            行级打印段(format_args!("{}", rust_str), true);
+            line_print_segment(format_args!("{}", rust_str), true);
 
             if let Some(runtime_mutex) = RUNTIME.as_ref() {
                 if let Ok(runtime) = runtime_mutex.read() {
@@ -364,21 +364,21 @@ pub extern "C" fn qi_io_eprint(s: *const c_char) -> c_int {
 /// Print an integer
 #[no_mangle]
 pub extern "C" fn qi_runtime_print_int(value: i64) -> c_int {
-    行级打印段(format_args!("{}", value), false);
+    line_print_segment(format_args!("{}", value), false);
     0
 }
 
 /// Print an integer with newline
 #[no_mangle]
 pub extern "C" fn qi_runtime_println_int(value: i64) -> c_int {
-    行级打印段(format_args!("{}", value), true);
+    line_print_segment(format_args!("{}", value), true);
     0
 }
 
 /// Print a float
 #[no_mangle]
 pub extern "C" fn qi_runtime_print_float(value: f64) -> c_int {
-    行级打印段(format_args!("{}", value), false);
+    line_print_segment(format_args!("{}", value), false);
     0
 }
 
@@ -387,9 +387,9 @@ pub extern "C" fn qi_runtime_print_float(value: f64) -> c_int {
 pub extern "C" fn qi_runtime_println_float(value: f64) -> c_int {
     // Format to always show decimal point for float values
     if value.fract() == 0.0 {
-        行级打印段(format_args!("{:.1}", value), true); // Show one decimal place for whole numbers
+        line_print_segment(format_args!("{:.1}", value), true); // Show one decimal place for whole numbers
     } else {
-        行级打印段(format_args!("{}", value), true); // Show normal format for fractions
+        line_print_segment(format_args!("{}", value), true); // Show normal format for fractions
     }
     0
 }
@@ -398,7 +398,7 @@ pub extern "C" fn qi_runtime_println_float(value: f64) -> c_int {
 #[no_mangle]
 pub extern "C" fn qi_runtime_print_bool(value: i32) -> c_int {
     let text = if value != 0 { "真" } else { "假" };
-    行级打印段(format_args!("{}", text), false);
+    line_print_segment(format_args!("{}", text), false);
     0
 }
 
@@ -406,7 +406,7 @@ pub extern "C" fn qi_runtime_print_bool(value: i32) -> c_int {
 #[no_mangle]
 pub extern "C" fn qi_runtime_println_bool(value: i32) -> c_int {
     let text = if value != 0 { "真" } else { "假" };
-    行级打印段(format_args!("{}", text), true);
+    line_print_segment(format_args!("{}", text), true);
     0
 }
 

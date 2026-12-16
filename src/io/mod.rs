@@ -21,7 +21,7 @@ pub mod tls_ffi;
 pub mod websocket_ffi;
 
 // Re-export main components
-pub use file::{文件操作, 文件模块};
+pub use file::{FileModule, FileOp};
 pub use filesystem::{FileEncoding, FileOperation, FileSystemInterface};
 pub use http::{
     HttpClient, HttpRequest, HttpResponse, NetworkInterface, TcpManager, TimeoutManager,

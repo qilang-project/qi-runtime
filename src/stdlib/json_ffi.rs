@@ -1098,7 +1098,7 @@ pub extern "C" fn qi_json_alloc_obj_array(n: i64) -> *mut std::os::raw::c_void {
     p as *mut std::os::raw::c_void
 }
 
-fn 新建qi数组(槽: &[i64]) -> *mut std::os::raw::c_void {
+fn new_qi_array(槽: &[i64]) -> *mut std::os::raw::c_void {
     let n = 槽.len();
     let p = super::rc_obj::qi_obj_alloc(((n + 1) * 8) as i64);
     unsafe {
@@ -1171,10 +1171,10 @@ pub extern "C" fn qi_json_object_keys(obj_id: i64) -> *mut std::os::raw::c_void 
         .iter()
         .map(|k| crate::stdlib::qi_str::rc_cstr_from_str(k) as i64)
         .collect();
-    新建qi数组(&槽)
+    new_qi_array(&槽)
 }
 
-fn 取字段数组(obj_id: i64, key: *const c_char) -> Option<Vec<Value>> {
+fn get_field_array(obj_id: i64, key: *const c_char) -> Option<Vec<Value>> {
     if obj_id <= 0 || key.is_null() {
         return None;
     }
@@ -1196,7 +1196,7 @@ pub extern "C" fn qi_json_field_str_array(
     obj_id: i64,
     key: *const c_char,
 ) -> *mut std::os::raw::c_void {
-    let a = 取字段数组(obj_id, key).unwrap_or_default();
+    let a = get_field_array(obj_id, key).unwrap_or_default();
     let 槽: Vec<i64> = a
         .iter()
         .map(|v| {
@@ -1207,7 +1207,7 @@ pub extern "C" fn qi_json_field_str_array(
             crate::stdlib::qi_str::rc_cstr_from_str(&s) as i64
         })
         .collect();
-    新建qi数组(&槽)
+    new_qi_array(&槽)
 }
 
 /// 对象字段(JSON 数组) → Qi 整数数组。非整数元素按 0。
@@ -1216,9 +1216,9 @@ pub extern "C" fn qi_json_field_int_array(
     obj_id: i64,
     key: *const c_char,
 ) -> *mut std::os::raw::c_void {
-    let a = 取字段数组(obj_id, key).unwrap_or_default();
+    let a = get_field_array(obj_id, key).unwrap_or_default();
     let 槽: Vec<i64> = a.iter().map(|v| v.as_i64().unwrap_or(0)).collect();
-    新建qi数组(&槽)
+    new_qi_array(&槽)
 }
 
 /// 对象字段(JSON 数组) → Qi 浮点数组。非数字元素按 0.0。
@@ -1227,10 +1227,10 @@ pub extern "C" fn qi_json_field_float_array(
     obj_id: i64,
     key: *const c_char,
 ) -> *mut std::os::raw::c_void {
-    let a = 取字段数组(obj_id, key).unwrap_or_default();
+    let a = get_field_array(obj_id, key).unwrap_or_default();
     let 槽: Vec<i64> = a
         .iter()
         .map(|v| v.as_f64().unwrap_or(0.0).to_bits() as i64)
         .collect();
-    新建qi数组(&槽)
+    new_qi_array(&槽)
 }

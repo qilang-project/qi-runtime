@@ -28,33 +28,33 @@ pub type VectorResult<T> = Result<T, VectorError>;
 
 /// 向量 (Vector) - 数学向量类型
 #[derive(Debug, Clone, PartialEq)]
-pub struct 向量 {
+pub struct Vector {
     /// 向量元素
     pub 元素: Vec<f64>,
 }
 
-impl 向量 {
+impl Vector {
     /// 创建新向量
-    pub fn 创建(元素: Vec<f64>) -> Self {
+    pub fn new(元素: Vec<f64>) -> Self {
         Self { 元素 }
     }
 
     /// 从数组创建
-    pub fn 从数组(arr: &[f64]) -> Self {
+    pub fn from_slice(arr: &[f64]) -> Self {
         Self {
             元素: arr.to_vec()
         }
     }
 
     /// 零向量
-    pub fn 零向量(维度: usize) -> Self {
+    pub fn zeros(维度: usize) -> Self {
         Self {
             元素: vec![0.0; 维度],
         }
     }
 
     /// 单位向量
-    pub fn 单位向量(维度: usize, 位置: usize) -> VectorResult<Self> {
+    pub fn unit(维度: usize, 位置: usize) -> VectorResult<Self> {
         if 位置 >= 维度 {
             return Err(VectorError::InvalidOperation("位置超出维度".to_string()));
         }
@@ -64,18 +64,18 @@ impl 向量 {
     }
 
     /// 获取维度
-    pub fn 维度(&self) -> usize {
+    pub fn dim(&self) -> usize {
         self.元素.len()
     }
 
     /// 获取长度(模)
-    pub fn 长度(&self) -> f64 {
+    pub fn norm(&self) -> f64 {
         self.元素.iter().map(|x| x * x).sum::<f64>().sqrt()
     }
 
     /// 归一化
-    pub fn 归一化(&self) -> VectorResult<Self> {
-        let 长度 = self.长度();
+    pub fn normalize(&self) -> VectorResult<Self> {
+        let 长度 = self.norm();
         if 长度 == 0.0 {
             return Err(VectorError::InvalidOperation(
                 "零向量无法归一化".to_string(),
@@ -87,8 +87,8 @@ impl 向量 {
     }
 
     /// 向量加法
-    pub fn 加(&self, 其他: &向量) -> VectorResult<Self> {
-        if self.维度() != 其他.维度() {
+    pub fn add(&self, 其他: &Vector) -> VectorResult<Self> {
+        if self.dim() != 其他.dim() {
             return Err(VectorError::InvalidOperation("向量维度不匹配".to_string()));
         }
         Ok(Self {
@@ -102,8 +102,8 @@ impl 向量 {
     }
 
     /// 向量减法
-    pub fn 减(&self, 其他: &向量) -> VectorResult<Self> {
-        if self.维度() != 其他.维度() {
+    pub fn sub(&self, 其他: &Vector) -> VectorResult<Self> {
+        if self.dim() != 其他.dim() {
             return Err(VectorError::InvalidOperation("向量维度不匹配".to_string()));
         }
         Ok(Self {
@@ -117,15 +117,15 @@ impl 向量 {
     }
 
     /// 数量乘法
-    pub fn 数乘(&self, 标量: f64) -> Self {
+    pub fn scale(&self, 标量: f64) -> Self {
         Self {
             元素: self.元素.iter().map(|x| x * 标量).collect(),
         }
     }
 
     /// 点积
-    pub fn 点积(&self, 其他: &向量) -> VectorResult<f64> {
-        if self.维度() != 其他.维度() {
+    pub fn dot(&self, 其他: &Vector) -> VectorResult<f64> {
+        if self.dim() != 其他.dim() {
             return Err(VectorError::InvalidOperation("向量维度不匹配".to_string()));
         }
         Ok(self
@@ -137,8 +137,8 @@ impl 向量 {
     }
 
     /// 叉积 (仅适用于3维向量)
-    pub fn 叉积(&self, 其他: &向量) -> VectorResult<Self> {
-        if self.维度() != 3 || 其他.维度() != 3 {
+    pub fn cross(&self, 其他: &Vector) -> VectorResult<Self> {
+        if self.dim() != 3 || 其他.dim() != 3 {
             return Err(VectorError::InvalidOperation(
                 "叉积仅支持3维向量".to_string(),
             ));
@@ -155,8 +155,8 @@ impl 向量 {
     }
 
     /// 元素级乘法 (Hadamard积)
-    pub fn 元素乘(&self, 其他: &向量) -> VectorResult<Self> {
-        if self.维度() != 其他.维度() {
+    pub fn elem_mul(&self, 其他: &Vector) -> VectorResult<Self> {
+        if self.dim() != 其他.dim() {
             return Err(VectorError::InvalidOperation("向量维度不匹配".to_string()));
         }
         Ok(Self {
@@ -170,8 +170,8 @@ impl 向量 {
     }
 
     /// 元素级除法
-    pub fn 元素除(&self, 其他: &向量) -> VectorResult<Self> {
-        if self.维度() != 其他.维度() {
+    pub fn elem_div(&self, 其他: &Vector) -> VectorResult<Self> {
+        if self.dim() != 其他.dim() {
             return Err(VectorError::InvalidOperation("向量维度不匹配".to_string()));
         }
         for &值 in &其他.元素 {
@@ -190,79 +190,79 @@ impl 向量 {
     }
 
     /// 向量投影 (将self投影到other上)
-    pub fn 投影(&self, 其他: &向量) -> VectorResult<Self> {
-        let 点积 = self.点积(其他)?;
+    pub fn project(&self, 其他: &Vector) -> VectorResult<Self> {
+        let dot = self.dot(其他)?;
         let 长度平方 = 其他.元素.iter().map(|x| x * x).sum::<f64>();
         if 长度平方 == 0.0 {
             return Err(VectorError::InvalidOperation(
                 "无法投影到零向量".to_string(),
             ));
         }
-        Ok(其他.数乘(点积 / 长度平方))
+        Ok(其他.scale(dot / 长度平方))
     }
 
     /// 距离
-    pub fn 距离(&self, 其他: &向量) -> VectorResult<f64> {
-        Ok(self.减(其他)?.长度())
+    pub fn distance(&self, 其他: &Vector) -> VectorResult<f64> {
+        Ok(self.sub(其他)?.norm())
     }
 
     /// 夹角 (弧度)
-    pub fn 夹角(&self, 其他: &向量) -> VectorResult<f64> {
-        let 点积 = self.点积(其他)?;
-        let 长度积 = self.长度() * 其他.长度();
+    pub fn angle(&self, 其他: &Vector) -> VectorResult<f64> {
+        let dot = self.dot(其他)?;
+        let 长度积 = self.norm() * 其他.norm();
         if 长度积 == 0.0 {
             return Err(VectorError::InvalidOperation("零向量没有夹角".to_string()));
         }
-        Ok((点积 / 长度积).acos())
+        Ok((dot / 长度积).acos())
     }
 }
 
 /// 向量数学模块
 #[derive(Debug)]
-pub struct 向量模块 {
+pub struct VectorModule {
     /// 缓存的常用向量
-    常用向量: HashMap<String, 向量>,
+    常用向量: HashMap<String, Vector>,
 }
 
-impl 向量模块 {
+impl VectorModule {
     /// 创建新模块
-    pub fn 创建() -> Self {
+    pub fn new() -> Self {
         let mut 模块 = Self {
             常用向量: HashMap::new(),
         };
-        模块.初始化常用向量();
+        模块.init_common_vectors();
         模块
     }
 
     /// 初始化常用向量
-    fn 初始化常用向量(&mut self) {
+    fn init_common_vectors(&mut self) {
         // 2D基向量
         self.常用向量
-            .insert("单位X".to_string(), 向量::从数组(&[1.0, 0.0]));
+            .insert("单位X".to_string(), Vector::from_slice(&[1.0, 0.0]));
         self.常用向量
-            .insert("单位Y".to_string(), 向量::从数组(&[0.0, 1.0]));
+            .insert("单位Y".to_string(), Vector::from_slice(&[0.0, 1.0]));
 
         // 3D基向量
         self.常用向量
-            .insert("单位X3D".to_string(), 向量::从数组(&[1.0, 0.0, 0.0]));
+            .insert("单位X3D".to_string(), Vector::from_slice(&[1.0, 0.0, 0.0]));
         self.常用向量
-            .insert("单位Y3D".to_string(), 向量::从数组(&[0.0, 1.0, 0.0]));
+            .insert("单位Y3D".to_string(), Vector::from_slice(&[0.0, 1.0, 0.0]));
         self.常用向量
-            .insert("单位Z3D".to_string(), 向量::从数组(&[0.0, 0.0, 1.0]));
+            .insert("单位Z3D".to_string(), Vector::from_slice(&[0.0, 0.0, 1.0]));
     }
 
     /// 获取常用向量
-    pub fn 获取常用向量(&self, 名称: &str) -> Option<&向量> {
+    pub fn get_common_vector(&self, 名称: &str) -> Option<&Vector> {
         self.常用向量.get(名称)
     }
 
     /// 向量化运算 - 对数组中每个元素应用函数
-    pub fn 向量化(&self, 数据: &[f64], 函数: fn(f64) -> f64) -> Vec<f64> {
+    pub fn vectorize(&self, 数据: &[f64], 函数: fn(f64) -> f64) -> Vec<f64> {
         数据.iter().map(|&x| 函数(x)).collect()
     }
 
     /// 向量化 - 平方根
-    pub fn 向量化平方根(&self, 数据: &[f64]) -> VectorResult<Vec<f64>> {
+    pub fn vec_sqrt(&self, 数据: &[f64]) -> VectorResult<Vec<f64>> {
         let mut 结果 = Vec::with_capacity(数据.len());
         for &值 in 数据 {
             if 值 < 0.0 {
@@ -276,22 +276,22 @@ impl 向量模块 {
     }
 
     /// 向量化 - 正弦
-    pub fn 向量化正弦(&self, 数据: &[f64]) -> Vec<f64> {
+    pub fn vec_sin(&self, 数据: &[f64]) -> Vec<f64> {
         数据.iter().map(|&x| x.sin()).collect()
     }
 
     /// 向量化 - 余弦
-    pub fn 向量化余弦(&self, 数据: &[f64]) -> Vec<f64> {
+    pub fn vec_cos(&self, 数据: &[f64]) -> Vec<f64> {
         数据.iter().map(|&x| x.cos()).collect()
     }
 
     /// 向量化 - 指数
-    pub fn 向量化指数(&self, 数据: &[f64]) -> Vec<f64> {
+    pub fn vec_exp(&self, 数据: &[f64]) -> Vec<f64> {
         数据.iter().map(|&x| x.exp()).collect()
     }
 
     /// 向量化 - 自然对数
-    pub fn 向量化对数(&self, 数据: &[f64]) -> VectorResult<Vec<f64>> {
+    pub fn vec_ln(&self, 数据: &[f64]) -> VectorResult<Vec<f64>> {
         let mut 结果 = Vec::with_capacity(数据.len());
         for &值 in 数据 {
             if 值 <= 0.0 {
@@ -305,37 +305,37 @@ impl 向量模块 {
     }
 
     /// 向量化 - 幂运算
-    pub fn 向量化幂(&self, 数据: &[f64], 指数: f64) -> Vec<f64> {
+    pub fn vec_pow(&self, 数据: &[f64], 指数: f64) -> Vec<f64> {
         数据.iter().map(|&x| x.powf(指数)).collect()
     }
 
     /// 向量化 - 绝对值
-    pub fn 向量化绝对值(&self, 数据: &[f64]) -> Vec<f64> {
+    pub fn vec_abs(&self, 数据: &[f64]) -> Vec<f64> {
         数据.iter().map(|&x| x.abs()).collect()
     }
 
     /// 聚合函数 - 求和
-    pub fn 求和(&self, 数据: &[f64]) -> f64 {
+    pub fn sum(&self, 数据: &[f64]) -> f64 {
         数据.iter().sum()
     }
 
     /// 聚合函数 - 求积
-    pub fn 求积(&self, 数据: &[f64]) -> f64 {
+    pub fn product(&self, 数据: &[f64]) -> f64 {
         数据.iter().product()
     }
 
     /// 聚合函数 - 平均值
-    pub fn 平均值(&self, 数据: &[f64]) -> VectorResult<f64> {
+    pub fn mean(&self, 数据: &[f64]) -> VectorResult<f64> {
         if 数据.is_empty() {
             return Err(VectorError::InvalidOperation(
                 "空数组没有平均值".to_string(),
             ));
         }
-        Ok(self.求和(数据) / 数据.len() as f64)
+        Ok(self.sum(数据) / 数据.len() as f64)
     }
 
     /// 聚合函数 - 最大值
-    pub fn 最大值(&self, 数据: &[f64]) -> VectorResult<f64> {
+    pub fn max_val(&self, 数据: &[f64]) -> VectorResult<f64> {
         数据
             .iter()
             .max_by(|a, b| a.partial_cmp(b).unwrap())
@@ -344,7 +344,7 @@ impl 向量模块 {
     }
 
     /// 聚合函数 - 最小值
-    pub fn 最小值(&self, 数据: &[f64]) -> VectorResult<f64> {
+    pub fn min_val(&self, 数据: &[f64]) -> VectorResult<f64> {
         数据
             .iter()
             .min_by(|a, b| a.partial_cmp(b).unwrap())
@@ -353,21 +353,21 @@ impl 向量模块 {
     }
 
     /// 统计函数 - 方差
-    pub fn 方差(&self, 数据: &[f64]) -> VectorResult<f64> {
-        let 平均 = self.平均值(数据)?;
+    pub fn variance(&self, 数据: &[f64]) -> VectorResult<f64> {
+        let 平均 = self.mean(数据)?;
         let 平方和 = 数据.iter().map(|x| (x - 平均).powi(2)).sum::<f64>();
         Ok(平方和 / 数据.len() as f64)
     }
 
     /// 统计函数 - 标准差
-    pub fn 标准差(&self, 数据: &[f64]) -> VectorResult<f64> {
-        Ok(self.方差(数据)?.sqrt())
+    pub fn std_dev(&self, 数据: &[f64]) -> VectorResult<f64> {
+        Ok(self.variance(数据)?.sqrt())
     }
 }
 
-impl Default for 向量模块 {
+impl Default for VectorModule {
     fn default() -> Self {
-        Self::创建()
+        Self::new()
     }
 }
 
@@ -376,43 +376,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 测试向量创建() {
-        let v = 向量::从数组(&[1.0, 2.0, 3.0]);
-        assert_eq!(v.维度(), 3);
+    fn test_vector_create() {
+        let v = Vector::from_slice(&[1.0, 2.0, 3.0]);
+        assert_eq!(v.dim(), 3);
         assert_eq!(v.元素, vec![1.0, 2.0, 3.0]);
     }
 
     #[test]
-    fn 测试向量加法() {
-        let v1 = 向量::从数组(&[1.0, 2.0]);
-        let v2 = 向量::从数组(&[3.0, 4.0]);
-        let 结果 = v1.加(&v2).unwrap();
+    fn test_vector_add() {
+        let v1 = Vector::from_slice(&[1.0, 2.0]);
+        let v2 = Vector::from_slice(&[3.0, 4.0]);
+        let 结果 = v1.add(&v2).unwrap();
         assert_eq!(结果.元素, vec![4.0, 6.0]);
     }
 
     #[test]
-    fn 测试点积() {
-        let v1 = 向量::从数组(&[1.0, 2.0, 3.0]);
-        let v2 = 向量::从数组(&[4.0, 5.0, 6.0]);
-        let 结果 = v1.点积(&v2).unwrap();
+    fn test_dot_product() {
+        let v1 = Vector::from_slice(&[1.0, 2.0, 3.0]);
+        let v2 = Vector::from_slice(&[4.0, 5.0, 6.0]);
+        let 结果 = v1.dot(&v2).unwrap();
         assert_eq!(结果, 32.0); // 1*4 + 2*5 + 3*6 = 32
     }
 
     #[test]
-    fn 测试向量化运算() {
-        let 模块 = 向量模块::创建();
+    fn test_vectorized_ops() {
+        let 模块 = VectorModule::new();
         let 数据 = vec![1.0, 4.0, 9.0, 16.0];
-        let 结果 = 模块.向量化平方根(&数据).unwrap();
+        let 结果 = 模块.vec_sqrt(&数据).unwrap();
         assert_eq!(结果, vec![1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]
-    fn 测试统计函数() {
-        let 模块 = 向量模块::创建();
+    fn test_stats_fns() {
+        let 模块 = VectorModule::new();
         let 数据 = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        assert_eq!(模块.求和(&数据), 15.0);
-        assert_eq!(模块.平均值(&数据).unwrap(), 3.0);
-        assert_eq!(模块.最大值(&数据).unwrap(), 5.0);
-        assert_eq!(模块.最小值(&数据).unwrap(), 1.0);
+        assert_eq!(模块.sum(&数据), 15.0);
+        assert_eq!(模块.mean(&数据).unwrap(), 3.0);
+        assert_eq!(模块.max_val(&数据).unwrap(), 5.0);
+        assert_eq!(模块.min_val(&数据).unwrap(), 1.0);
     }
 }

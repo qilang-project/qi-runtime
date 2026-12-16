@@ -2,23 +2,23 @@
 //!
 //! 为 Qi 语言提供 C 接口的文件操作函数
 
-use super::file::{文件操作, 文件模块};
+use super::file::{FileModule, FileOp};
 use crate::stdlib::StdlibValue;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::sync::OnceLock;
 
 // 全局文件模块实例
-static 全局文件模块: OnceLock<文件模块> = OnceLock::new();
+static GLOBAL_FILE_MODULE: OnceLock<FileModule> = OnceLock::new();
 
-fn 获取文件模块() -> &'static 文件模块 {
-    全局文件模块.get_or_init(|| 文件模块::创建())
+fn get_file_module() -> &'static FileModule {
+    GLOBAL_FILE_MODULE.get_or_init(|| FileModule::new())
 }
 
 /// 初始化文件模块
 #[no_mangle]
 pub extern "C" fn qi_io_init() {
-    let _ = 获取文件模块();
+    let _ = get_file_module();
 }
 
 /// 读取文件内容。
@@ -37,8 +37,8 @@ pub extern "C" fn qi_io_read_file(path: *const c_char) -> *mut c_char {
         let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(路径)];
 
-        let 模块 = 获取文件模块();
-        match 模块.执行操作(文件操作::读取, &参数) {
+        let 模块 = get_file_module();
+        match 模块.execute_op(FileOp::读取, &参数) {
             Ok(StdlibValue::String(内容)) => crate::stdlib::qi_str::rc_cstr_from_string(内容),
             _ => empty(),
         }
@@ -57,8 +57,8 @@ pub extern "C" fn qi_io_write_file(path: *const c_char, content: *const c_char) 
         let 内容 = CStr::from_ptr(content).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(路径), StdlibValue::String(内容)];
 
-        let 模块 = 获取文件模块();
-        match 模块.执行操作(文件操作::写入, &参数) {
+        let 模块 = get_file_module();
+        match 模块.execute_op(FileOp::写入, &参数) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -77,8 +77,8 @@ pub extern "C" fn qi_io_append_file(path: *const c_char, content: *const c_char)
         let 内容 = CStr::from_ptr(content).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(路径), StdlibValue::String(内容)];
 
-        let 模块 = 获取文件模块();
-        match 模块.执行操作(文件操作::追加, &参数) {
+        let 模块 = get_file_module();
+        match 模块.execute_op(FileOp::追加, &参数) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -96,8 +96,8 @@ pub extern "C" fn qi_io_delete_file(path: *const c_char) -> i64 {
         let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(路径)];
 
-        let 模块 = 获取文件模块();
-        match 模块.执行操作(文件操作::删除, &参数) {
+        let 模块 = get_file_module();
+        match 模块.execute_op(FileOp::删除, &参数) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -133,8 +133,8 @@ pub extern "C" fn qi_io_create_file(path: *const c_char) -> i64 {
         let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(路径)];
 
-        let 模块 = 获取文件模块();
-        match 模块.执行操作(文件操作::创建, &参数) {
+        let 模块 = get_file_module();
+        match 模块.execute_op(FileOp::创建, &参数) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -152,8 +152,8 @@ pub extern "C" fn qi_io_file_exists(path: *const c_char) -> i64 {
         let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(路径)];
 
-        let 模块 = 获取文件模块();
-        match 模块.执行操作(文件操作::存在, &参数) {
+        let 模块 = get_file_module();
+        match 模块.execute_op(FileOp::存在, &参数) {
             Ok(StdlibValue::Boolean(exists)) => {
                 if exists {
                     1
@@ -177,8 +177,8 @@ pub extern "C" fn qi_io_file_size(path: *const c_char) -> i64 {
         let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(路径)];
 
-        let 模块 = 获取文件模块();
-        match 模块.执行操作(文件操作::大小, &参数) {
+        let 模块 = get_file_module();
+        match 模块.execute_op(FileOp::大小, &参数) {
             Ok(StdlibValue::Integer(size)) => size,
             _ => -1,
         }
@@ -196,8 +196,8 @@ pub extern "C" fn qi_io_create_dir(path: *const c_char) -> i64 {
         let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(路径)];
 
-        let 模块 = 获取文件模块();
-        match 模块.执行操作(文件操作::创建目录, &参数) {
+        let 模块 = get_file_module();
+        match 模块.execute_op(FileOp::CreateDir, &参数) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -241,8 +241,8 @@ pub extern "C" fn qi_io_delete_dir(path: *const c_char) -> i64 {
         let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
         let 参数 = vec![StdlibValue::String(路径)];
 
-        let 模块 = 获取文件模块();
-        match 模块.执行操作(文件操作::删除目录, &参数) {
+        let 模块 = get_file_module();
+        match 模块.execute_op(FileOp::RemoveDir, &参数) {
             Ok(_) => 1,
             _ => 0,
         }

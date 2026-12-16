@@ -146,19 +146,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 指数对数互逆() {
+    fn test_exp_log_inverse() {
         assert!((qi_math_exp(1.0) - std::f64::consts::E).abs() < 1e-12);
         assert!((qi_math_ln(qi_math_exp(3.0)) - 3.0).abs() < 1e-12);
     }
 
     #[test]
-    fn 开方与幂() {
+    fn test_sqrt_and_pow() {
         assert!((qi_math_sqrt(9.0) - 3.0).abs() < 1e-12);
         assert!((qi_math_pow(2.0, 10.0) - 1024.0).abs() < 1e-9);
     }
 
     #[test]
-    fn 三角与取整() {
+    fn test_trig_and_round() {
         assert!((qi_math_sin(qi_math_pi() / 2.0) - 1.0).abs() < 1e-12);
         assert_eq!(qi_math_floor(3.7), 3.0);
         assert_eq!(qi_math_ceil(3.2), 4.0);

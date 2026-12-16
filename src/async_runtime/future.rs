@@ -190,7 +190,7 @@ impl Future {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             tokio::task::block_in_place(|| handle.block_on(self.await_value_async()))
         } else {
-            crate::async_runtime::ffi::全局异步运行时().block_on(self.await_value_async())
+            crate::async_runtime::ffi::global_async_runtime().block_on(self.await_value_async())
         }
     }
 

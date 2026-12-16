@@ -31,10 +31,10 @@ static RUNTIME_INIT: OnceLock<()> = OnceLock::new();
 /// 全局 tokio runtime —— 所有 `启动` 派发的 goroutine 都跑在这里。
 /// async-aware IO（比如 时间.异步睡眠毫秒）能在 task 之间真 yield；
 /// sync IO 仍会 pin 一个 worker（这是 qi 同步代码的固有限制，要语言级 async/await 才能解开）。
-pub(crate) static 全局TOKIO: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+pub(crate) static GLOBAL_TOKIO: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
-pub(crate) fn 全局异步运行时() -> &'static tokio::runtime::Runtime {
-    全局TOKIO.get_or_init(|| {
+pub(crate) fn global_async_runtime() -> &'static tokio::runtime::Runtime {
+    GLOBAL_TOKIO.get_or_init(|| {
         let workers = std::env::var("QI_ASYNC_WORKERS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -95,7 +95,7 @@ fn ensure_runtime_initialized() {
         let _ = TIMER_REGISTRY.set(Mutex::new(HashMap::new()));
     });
     // 预热全局 tokio runtime，避免第一个 启动 付 runtime-build 成本
-    let _ = 全局异步运行时();
+    let _ = global_async_runtime();
 }
 
 /// Create a new async task
@@ -281,7 +281,7 @@ pub extern "C" fn qi_runtime_spawn_goroutine(function_ptr: *const c_void) {
     // sync wrapper → spawn_blocking 走 tokio 的 blocking pool（默认上限可调）。
     // 这样 sync 的 goroutine body 不会 pin 主 worker pool；同时 blocking pool
     // 自己能伸缩到 max_blocking_threads。
-    全局异步运行时().spawn_blocking(move || {
+    global_async_runtime().spawn_blocking(move || {
         let _live = LiveGoroutineTicket::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             let _g = crate::stdlib::exception_ffi::GoroutineGuard::new();
@@ -326,7 +326,7 @@ pub extern "C" fn qi_runtime_spawn_goroutine_with_args(
         }
     };
 
-    全局异步运行时().spawn_blocking(move || {
+    global_async_runtime().spawn_blocking(move || {
         let _live = LiveGoroutineTicket::new();
         let copied = copied;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -418,7 +418,7 @@ pub extern "C" fn qi_runtime_spawn_goroutine_handle(closure_obj: *const c_void) 
     }
 
     let obj_addr = closure_obj as usize;
-    全局异步运行时().spawn_blocking(move || {
+    global_async_runtime().spawn_blocking(move || {
         let _live = LiveGoroutineTicket::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             let _g = crate::stdlib::exception_ffi::GoroutineGuard::new();

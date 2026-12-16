@@ -12,83 +12,79 @@ use mysql::{Conn, Opts, Params, Row as MySQLRow, Value as MySQLValue};
 /// 后者读的是**最近一个 OK 包**里的值：紧跟一条 SELECT 或 COMMIT 之后就归 0，
 /// 而 SQLite 的 `last_insert_rowid()` 和 PG 的 `lastval()` 都是会话内持续有效的。
 /// 三个后端语义要一致，所以只在拿到非 0 时更新。
-struct MySQL连接 {
+struct MysqlConn {
     连接: Conn,
     最后插入: i64,
 }
 
-fn 转mysql错误(错误: mysql::Error) -> 数据库错误 {
-    数据库错误::新(错误.to_string())
+fn to_mysql_err(错误: mysql::Error) -> DbError {
+    DbError::new(错误.to_string())
 }
 
-impl MySQL连接 {
-    fn 打开(连接串: &str) -> Result<MySQL连接, 数据库错误> {
-        let 选项 = Opts::from_url(连接串).map_err(|错误| 数据库错误::新(错误.to_string()))?;
-        Ok(MySQL连接 {
-            连接: Conn::new(选项).map_err(转mysql错误)?,
+impl MysqlConn {
+    fn open(连接串: &str) -> Result<MysqlConn, DbError> {
+        let 选项 = Opts::from_url(连接串).map_err(|错误| DbError::new(错误.to_string()))?;
+        Ok(MysqlConn {
+            连接: Conn::new(选项).map_err(to_mysql_err)?,
             最后插入: 0,
         })
     }
 
-    fn 执行(&mut self, sql: &str) -> Result<usize, 数据库错误> {
+    fn exec(&mut self, sql: &str) -> Result<usize, DbError> {
         // 文本协议：DDL 和多语句都能过，返回值只要影响行数。
-        self.连接.query_drop(sql).map_err(转mysql错误)?;
-        self.记住插入id();
+        self.连接.query_drop(sql).map_err(to_mysql_err)?;
+        self.record_last_insert_id();
         Ok(self.连接.affected_rows() as usize)
     }
 
-    fn 执行参数(
-        &mut self,
-        sql: &str,
-        参数: &[参数值],
-    ) -> Result<(usize, i64), 数据库错误> {
+    fn exec_params(&mut self, sql: &str, 参数: &[ParamValue]) -> Result<(usize, i64), DbError> {
         self.连接
-            .exec_drop(sql, 转mysql参数(参数))
-            .map_err(转mysql错误)?;
+            .exec_drop(sql, to_mysql_param(参数))
+            .map_err(to_mysql_err)?;
         let 行数 = self.连接.affected_rows() as usize;
-        self.记住插入id();
+        self.record_last_insert_id();
         Ok((行数, self.最后插入))
     }
 
-    fn 记住插入id(&mut self) {
+    fn record_last_insert_id(&mut self) {
         let 新值 = self.连接.last_insert_id() as i64;
         if 新值 != 0 {
             self.最后插入 = 新值;
         }
     }
 
-    fn 查询(&mut self, sql: &str, 参数: &[参数值]) -> Result<String, 数据库错误> {
+    fn query(&mut self, sql: &str, 参数: &[ParamValue]) -> Result<String, DbError> {
         // 一律走预处理（二进制协议）：文本协议把整数也当字节串返回，
         // JSON 里就会变成 "3" 而不是 3，跟 SQLite/PG 的结果对不上。
         let 行集: Vec<MySQLRow> = self
             .连接
-            .exec(sql, 转mysql参数(参数))
-            .map_err(转mysql错误)?;
-        let 结果: Vec<JsonValue> = 行集.iter().map(mysql行转json).collect();
+            .exec(sql, to_mysql_param(参数))
+            .map_err(to_mysql_err)?;
+        let 结果: Vec<JsonValue> = 行集.iter().map(mysql_row_to_json).collect();
         Ok(JsonValue::Array(结果).to_string())
     }
 
-    fn 事务(&mut self, 动作: 事务动作) -> Result<(), 数据库错误> {
+    fn run_tx(&mut self, 动作: TxAction) -> Result<(), DbError> {
         let sql = match 动作 {
-            事务动作::开始 | 事务动作::独占开始 => "START TRANSACTION",
-            事务动作::提交 => "COMMIT",
-            事务动作::回滚 => "ROLLBACK",
+            TxAction::开始 | TxAction::独占开始 => "START TRANSACTION",
+            TxAction::提交 => "COMMIT",
+            TxAction::回滚 => "ROLLBACK",
         };
-        self.连接.query_drop(sql).map_err(转mysql错误)
+        self.连接.query_drop(sql).map_err(to_mysql_err)
     }
 
-    fn 最后插入id(&mut self) -> i64 {
+    fn last_insert_id(&mut self) -> i64 {
         self.最后插入
     }
 
     /// COM_PING 是最便宜的往返（不解析 SQL、不走查询路径），服务端重启后
     /// 这里会立刻报错，连接池据此丢弃僵尸连接。
-    fn 探活(&mut self) -> Result<(), 数据库错误> {
-        self.连接.ping().map_err(转mysql错误)
+    fn ping(&mut self) -> Result<(), DbError> {
+        self.连接.ping().map_err(to_mysql_err)
     }
 }
 
-fn 转mysql参数(参数: &[参数值]) -> Params {
+fn to_mysql_param(参数: &[ParamValue]) -> Params {
     if 参数.is_empty() {
         return Params::Empty;
     }
@@ -96,18 +92,18 @@ fn 转mysql参数(参数: &[参数值]) -> Params {
         参数
             .iter()
             .map(|值| match 值 {
-                参数值::空 => MySQLValue::NULL,
+                ParamValue::空 => MySQLValue::NULL,
                 // MySQL 没有真正的布尔，TINYINT(1) 就是 0/1，与 SQLite 一致。
-                参数值::布尔(值) => MySQLValue::Int(i64::from(*值)),
-                参数值::整数(值) => MySQLValue::Int(*值),
-                参数值::浮点(值) => MySQLValue::Double(*值),
-                参数值::文本(值) => MySQLValue::Bytes(值.as_bytes().to_vec()),
+                ParamValue::布尔(值) => MySQLValue::Int(i64::from(*值)),
+                ParamValue::整数(值) => MySQLValue::Int(*值),
+                ParamValue::浮点(值) => MySQLValue::Double(*值),
+                ParamValue::文本(值) => MySQLValue::Bytes(值.as_bytes().to_vec()),
             })
             .collect(),
     )
 }
 
-fn mysql行转json(行: &MySQLRow) -> JsonValue {
+fn mysql_row_to_json(行: &MySQLRow) -> JsonValue {
     let mut 对象 = serde_json::Map::new();
     let 列表: Vec<(String, ColumnType)> = 行
         .columns_ref()
@@ -117,13 +113,13 @@ fn mysql行转json(行: &MySQLRow) -> JsonValue {
     for (序号, (列名, 列类型)) in 列表.iter().enumerate() {
         let 值 = 行
             .as_ref(序号)
-            .map_or(JsonValue::Null, |值| 解码mysql值(*列类型, 值));
+            .map_or(JsonValue::Null, |值| decode_mysql_val(*列类型, 值));
         对象.insert(列名.clone(), 值);
     }
     JsonValue::Object(对象)
 }
 
-fn 解码mysql值(列类型: ColumnType, 值: &MySQLValue) -> JsonValue {
+fn decode_mysql_val(列类型: ColumnType, 值: &MySQLValue) -> JsonValue {
     match 值 {
         MySQLValue::NULL => JsonValue::Null,
         MySQLValue::Int(值) => json!(值),
@@ -156,11 +152,11 @@ fn 解码mysql值(列类型: ColumnType, 值: &MySQLValue) -> JsonValue {
                 json!(format!("{符号}{小时:02}:{分:02}:{秒:02}.{微秒:06}"))
             }
         }
-        MySQLValue::Bytes(字节) => 解码mysql字节(列类型, 字节),
+        MySQLValue::Bytes(字节) => decode_mysql_bytes(列类型, 字节),
     }
 }
 
-fn 解码mysql字节(列类型: ColumnType, 字节: &[u8]) -> JsonValue {
+fn decode_mysql_bytes(列类型: ColumnType, 字节: &[u8]) -> JsonValue {
     // DECIMAL 走的就是这条：MySQL 以文本回传，直接当字符串留住精度（设计文档 4.2）。
     if 列类型 == ColumnType::MYSQL_TYPE_JSON {
         return std::str::from_utf8(字节)

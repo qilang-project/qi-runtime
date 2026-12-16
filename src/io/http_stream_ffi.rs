@@ -176,13 +176,13 @@ pub extern "C" fn qi_http_stream_open(
         _ => return -1,
     };
 
-    let mut builder = crate::io::tls_client::http客户端().connect_timeout(Duration::from_millis(
-        if connect_timeout_ms > 0 {
+    let mut builder = crate::io::tls_client::build_http_client().connect_timeout(
+        Duration::from_millis(if connect_timeout_ms > 0 {
             connect_timeout_ms as u64
         } else {
             30_000
-        },
-    ));
+        }),
+    );
     // 总时限只在显式要求时设。默认不设是**故意**的：`.timeout()` 管的是整条
     // 请求（含读体），给 SSE 设一个就等于给流规定了寿命，到点无差别掐断。
     if total_timeout_ms > 0 {

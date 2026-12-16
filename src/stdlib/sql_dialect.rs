@@ -50,22 +50,22 @@
 
 /// 标识符里可以出现的字节。用来判断 `E'…'` 里的 E 是转义串前缀，还是某个名字的末字符
 /// （`价格E'x'` 不存在，但 `表E` 后面紧跟串的写法要防）。
-fn 是标识符字节(b: u8) -> bool {
+fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
 /// 把 `?` 占位符改写成 PostgreSQL 的 `$1 $2 …`
 ///
 /// 返回改写后的 SQL；遇到不该改的位置原样保留。无法可靠判定时返回 `Err`。
-pub fn 改写为PG占位符(sql: &str) -> Result<String, String> {
-    改写为PG占位符并计数(sql).map(|(改写后, _)| 改写后)
+pub fn rewrite_to_pg_placeholders(sql: &str) -> Result<String, String> {
+    rewrite_to_pg_placeholders_counted(sql).map(|(改写后, _)| 改写后)
 }
 
 /// 同 [`改写为PG占位符`]，另外给出本次改写产生的占位符个数。
 ///
 /// 驱动层拿它校验实参个数 —— 传少了直接读到垃圾寄存器这种事在本仓已经出过一次。
 /// 注意：SQL 本来就是 `$n` 写法（不含 `?`）时个数为 0，因为那种 SQL 不经过改写。
-pub fn 改写为PG占位符并计数(sql: &str) -> Result<(String, usize), String> {
+pub fn rewrite_to_pg_placeholders_counted(sql: &str) -> Result<(String, usize), String> {
     let 字节 = sql.as_bytes();
     if !字节.contains(&b'?') {
         return Ok((sql.to_string(), 0));
@@ -80,28 +80,30 @@ pub fn 改写为PG占位符并计数(sql: &str) -> Result<(String, usize), Strin
     while i < 长 {
         let c = 字节[i];
         match c {
-            b'\'' => i = 抄单引号串(字节, i, &mut 出, false)?,
+            b'\'' => i = copy_single_quoted(字节, i, &mut 出, false)?,
 
             // E'…' / e'…'：PG 里只有这种串认反斜杠转义，普通 '…' 不认
             // （standard_conforming_strings 默认 on）。区分开才能正确判断串在哪结束。
             b'E' | b'e'
                 if i + 1 < 长
                     && 字节[i + 1] == b'\''
-                    && (i == 0 || !是标识符字节(字节[i - 1])) =>
+                    && (i == 0 || !is_ident_byte(字节[i - 1])) =>
             {
                 出.push(c);
-                i = 抄单引号串(字节, i + 1, &mut 出, true)?;
+                i = copy_single_quoted(字节, i + 1, &mut 出, true)?;
             }
 
-            b'"' => i = 抄定界标识符(字节, i, &mut 出, b'"')?,
+            b'"' => i = copy_delimited_ident(字节, i, &mut 出, b'"')?,
 
             // 反引号是 MySQL 的标识符定界符。这层输出是给 PG 的、按说不该出现，
             // 但同一条 SQL 常量在应用里可能两个后端共用，跳过它有益无害。
-            b'`' => i = 抄定界标识符(字节, i, &mut 出, b'`')?,
+            b'`' => i = copy_delimited_ident(字节, i, &mut 出, b'`')?,
 
-            b'-' if i + 1 < 长 && 字节[i + 1] == b'-' => i = 抄行注释(字节, i, &mut 出),
+            b'-' if i + 1 < 长 && 字节[i + 1] == b'-' => i = copy_line_comment(字节, i, &mut 出),
 
-            b'/' if i + 1 < 长 && 字节[i + 1] == b'*' => i = 抄块注释(字节, i, &mut 出)?,
+            b'/' if i + 1 < 长 && 字节[i + 1] == b'*' => {
+                i = copy_block_comment(字节, i, &mut 出)?
+            }
 
             b'$' => {
                 if i + 1 < 长 && 字节[i + 1].is_ascii_digit() {
@@ -112,8 +114,8 @@ pub fn 改写为PG占位符并计数(sql: &str) -> Result<(String, usize), Strin
                         出.push(字节[i]);
                         i += 1;
                     }
-                } else if let Some(标签末) = 美元引用开头(字节, i) {
-                    i = 抄美元引用串(字节, i, 标签末, &mut 出)?;
+                } else if let Some(标签末) = dollar_quote_start(字节, i) {
+                    i = copy_dollar_quoted(字节, i, 标签末, &mut 出)?;
                 } else {
                     出.push(b'$');
                     i += 1;
@@ -167,7 +169,7 @@ pub fn 改写为PG占位符并计数(sql: &str) -> Result<(String, usize), Strin
 /// 抄一段 `'…'`。`起` 指向开头的单引号，返回结束引号之后的下标。
 ///
 /// `双写转义` 是 SQL 标准的 `''`，任何方言都得认；`反斜杠转义` 只对 `E'…'` 开。
-fn 抄单引号串(
+fn copy_single_quoted(
     字节: &[u8],
     起: usize,
     出: &mut Vec<u8>,
@@ -201,7 +203,7 @@ fn 抄单引号串(
 }
 
 /// 抄一段定界标识符：`"…"`（SQL 标准 / PG）或 `` `…` ``（MySQL）。两者都用「双写」转义定界符。
-fn 抄定界标识符(
+fn copy_delimited_ident(
     字节: &[u8], 起: usize, 出: &mut Vec<u8>, 界: u8
 ) -> Result<usize, String> {
     let 长 = 字节.len();
@@ -226,7 +228,7 @@ fn 抄定界标识符(
 }
 
 /// 抄 `-- …` 到行尾。换行本身留给主循环，省得处理 `\r\n`。
-fn 抄行注释(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> usize {
+fn copy_line_comment(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> usize {
     let mut j = 起;
     while j < 字节.len() && 字节[j] != b'\n' {
         出.push(字节[j]);
@@ -237,7 +239,7 @@ fn 抄行注释(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> usize {
 
 /// 抄 `/* … */`。PG 的块注释**可以嵌套**（和 C 不同），所以要数深度，
 /// 否则 `/* a /* ? */ b */` 会在第一个 `*/` 就以为注释结束，把后面的 `?` 当占位符改掉。
-fn 抄块注释(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> Result<usize, String> {
+fn copy_block_comment(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> Result<usize, String> {
     let 长 = 字节.len();
     let mut 深 = 0usize;
     let mut j = 起;
@@ -266,16 +268,16 @@ fn 抄块注释(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> Result<usize, S
 /// `起` 指向 `$`。若这里是美元引用串的开定界符（`$$` 或 `$标签$`），返回定界符之后的下标。
 ///
 /// 标签首字符不能是数字 —— 正是这一条把 `$1` 挡在外面，让它继续被当作 PG 占位符。
-fn 美元引用开头(字节: &[u8], 起: usize) -> Option<usize> {
+fn dollar_quote_start(字节: &[u8], 起: usize) -> Option<usize> {
     let 长 = 字节.len();
     let mut j = 起 + 1;
     if j < 长 && 字节[j] == b'$' {
         return Some(j + 1);
     }
-    if j >= 长 || 字节[j].is_ascii_digit() || !是标识符字节(字节[j]) {
+    if j >= 长 || 字节[j].is_ascii_digit() || !is_ident_byte(字节[j]) {
         return None;
     }
-    while j < 长 && 是标识符字节(字节[j]) {
+    while j < 长 && is_ident_byte(字节[j]) {
         j += 1;
     }
     if j < 长 && 字节[j] == b'$' {
@@ -287,7 +289,7 @@ fn 美元引用开头(字节: &[u8], 起: usize) -> Option<usize> {
 
 /// 抄 `$标签$ … $标签$`。内容一字不动 —— 里面通常是 PL/pgSQL 函数体，
 /// 什么字符都可能有。
-fn 抄美元引用串(
+fn copy_dollar_quoted(
     字节: &[u8],
     起: usize,
     标签末: usize,
@@ -313,60 +315,61 @@ fn 抄美元引用串(
 mod tests {
     use super::*;
 
-    fn 改(sql: &str) -> String {
-        改写为PG占位符(sql).unwrap()
+    fn rw(sql: &str) -> String {
+        rewrite_to_pg_placeholders(sql).unwrap()
     }
 
     // ── 基本 ──────────────────────────────────────────────
 
     #[test]
-    fn 空串() {
-        assert_eq!(改(""), "");
+    fn test_empty_string() {
+        assert_eq!(rw(""), "");
     }
 
     #[test]
-    fn 无占位符原样返回() {
+    fn test_no_placeholder_unchanged() {
         let sql = "SELECT 1 FROM 用户 WHERE 启用 = TRUE";
-        assert_eq!(改(sql), sql);
+        assert_eq!(rw(sql), sql);
     }
 
     #[test]
-    fn 已是美元占位符的原样返回() {
+    fn test_existing_dollar_unchanged() {
         let sql = "SELECT * FROM 卡片 WHERE 用户id = $1 AND 状态 = $2";
-        assert_eq!(改(sql), sql);
+        assert_eq!(rw(sql), sql);
         // 不含 ? 时不产生新占位符
-        assert_eq!(改写为PG占位符并计数(sql).unwrap().1, 0);
+        assert_eq!(rewrite_to_pg_placeholders_counted(sql).unwrap().1, 0);
     }
 
     #[test]
-    fn 只有一个问号() {
-        assert_eq!(改("?"), "$1");
+    fn test_single_qmark() {
+        assert_eq!(rw("?"), "$1");
     }
 
     #[test]
-    fn 问号在末尾() {
+    fn test_trailing_qmark() {
         assert_eq!(
-            改("SELECT * FROM 卡片 WHERE id = ?"),
+            rw("SELECT * FROM 卡片 WHERE id = ?"),
             "SELECT * FROM 卡片 WHERE id = $1"
         );
     }
 
     #[test]
-    fn 多参数按序编号() {
+    fn test_multi_params_numbered() {
         assert_eq!(
-            改("INSERT INTO 卡片 (用户id, 标题, 内容) VALUES (?, ?, ?)"),
+            rw("INSERT INTO 卡片 (用户id, 标题, 内容) VALUES (?, ?, ?)"),
             "INSERT INTO 卡片 (用户id, 标题, 内容) VALUES ($1, $2, $3)"
         );
     }
 
     #[test]
-    fn 紧贴运算符没有空格也认() {
-        assert_eq!(改("WHERE a=? AND b=?"), "WHERE a=$1 AND b=$2");
+    fn test_adjacent_operator_no_space() {
+        assert_eq!(rw("WHERE a=? AND b=?"), "WHERE a=$1 AND b=$2");
     }
 
     #[test]
-    fn 计数与改写一致() {
-        let (改写后, 个数) = 改写为PG占位符并计数("UPDATE t SET a=?, b=? WHERE id=?").unwrap();
+    fn test_count_matches_rewrite() {
+        let (改写后, 个数) =
+            rewrite_to_pg_placeholders_counted("UPDATE t SET a=?, b=? WHERE id=?").unwrap();
         assert_eq!(改写后, "UPDATE t SET a=$1, b=$2 WHERE id=$3");
         assert_eq!(个数, 3);
     }
@@ -374,46 +377,46 @@ mod tests {
     // ── 字符串字面量 ──────────────────────────────────────
 
     #[test]
-    fn 单引号串里的问号不动() {
+    fn test_qmark_in_single_quotes_ignored() {
         assert_eq!(
-            改("SELECT * FROM t WHERE 备注 = '真的吗？really?' AND id = ?"),
+            rw("SELECT * FROM t WHERE 备注 = '真的吗？really?' AND id = ?"),
             "SELECT * FROM t WHERE 备注 = '真的吗？really?' AND id = $1"
         );
     }
 
     #[test]
-    fn 单引号双写转义() {
+    fn test_escaped_single_quote() {
         // 'it''s ?' 整体是一个串，里面的 ? 不能改
-        assert_eq!(改("SELECT 'it''s ?', ?"), "SELECT 'it''s ?', $1");
+        assert_eq!(rw("SELECT 'it''s ?', ?"), "SELECT 'it''s ?', $1");
     }
 
     #[test]
-    fn 连续两个串各自闭合() {
-        assert_eq!(改("SELECT 'a?' , 'b?' , ?"), "SELECT 'a?' , 'b?' , $1");
+    fn test_adjacent_strings() {
+        assert_eq!(rw("SELECT 'a?' , 'b?' , ?"), "SELECT 'a?' , 'b?' , $1");
     }
 
     #[test]
-    fn E串认反斜杠转义() {
+    fn test_e_string_backslash_escape() {
         // E'it\'s ?' 里 \' 不结束串，? 仍在串内
-        assert_eq!(改(r"SELECT E'it\'s ?', ?"), r"SELECT E'it\'s ?', $1");
+        assert_eq!(rw(r"SELECT E'it\'s ?', ?"), r"SELECT E'it\'s ?', $1");
     }
 
     #[test]
-    fn 普通串不认反斜杠转义() {
+    fn test_plain_string_no_backslash_escape() {
         // standard_conforming_strings=on：'a\' 到这里就结束了，后面的 ? 是占位符
-        assert_eq!(改(r"SELECT 'a\', ?"), r"SELECT 'a\', $1");
+        assert_eq!(rw(r"SELECT 'a\', ?"), r"SELECT 'a\', $1");
     }
 
     #[test]
-    fn 标识符尾巴上的E不算转义串前缀() {
+    fn test_ident_ending_e_not_e_string() {
         // 列名 someE 后面紧跟一个普通串，别把 E 吃成前缀
-        assert_eq!(改(r"SELECT someE'a\', ?"), r"SELECT someE'a\', $1");
+        assert_eq!(rw(r"SELECT someE'a\', ?"), r"SELECT someE'a\', $1");
     }
 
     #[test]
-    fn 中文串与中文列名都不被劈开() {
+    fn test_cjk_strings_and_cols_intact() {
         assert_eq!(
-            改("SELECT 标题 FROM 绘本 WHERE 作者 = '张三？' AND 页数 > ?"),
+            rw("SELECT 标题 FROM 绘本 WHERE 作者 = '张三？' AND 页数 > ?"),
             "SELECT 标题 FROM 绘本 WHERE 作者 = '张三？' AND 页数 > $1"
         );
     }
@@ -421,22 +424,22 @@ mod tests {
     // ── 定界标识符 ────────────────────────────────────────
 
     #[test]
-    fn 双引号标识符里的问号不动() {
+    fn test_qmark_in_double_quotes_ignored() {
         assert_eq!(
-            改(r#"SELECT "my?col" FROM t WHERE id = ?"#),
+            rw(r#"SELECT "my?col" FROM t WHERE id = ?"#),
             r#"SELECT "my?col" FROM t WHERE id = $1"#
         );
     }
 
     #[test]
-    fn 双引号双写转义() {
-        assert_eq!(改(r#"SELECT "a""?b" , ?"#), r#"SELECT "a""?b" , $1"#);
+    fn test_escaped_double_quote() {
+        assert_eq!(rw(r#"SELECT "a""?b" , ?"#), r#"SELECT "a""?b" , $1"#);
     }
 
     #[test]
-    fn 反引号标识符里的问号不动() {
+    fn test_qmark_in_backticks_ignored() {
         assert_eq!(
-            改("SELECT `my?col` FROM t WHERE id = ?"),
+            rw("SELECT `my?col` FROM t WHERE id = ?"),
             "SELECT `my?col` FROM t WHERE id = $1"
         );
     }
@@ -444,43 +447,43 @@ mod tests {
     // ── 注释 ──────────────────────────────────────────────
 
     #[test]
-    fn 行注释里的问号不动() {
+    fn test_qmark_in_line_comment_ignored() {
         assert_eq!(
-            改("SELECT 1 -- 这里有个 ? 不算\nWHERE id = ?"),
+            rw("SELECT 1 -- 这里有个 ? 不算\nWHERE id = ?"),
             "SELECT 1 -- 这里有个 ? 不算\nWHERE id = $1"
         );
     }
 
     #[test]
-    fn 行注释在文件末尾没有换行() {
-        assert_eq!(改("SELECT ? -- 尾注释 ?"), "SELECT $1 -- 尾注释 ?");
+    fn test_line_comment_eof_no_newline() {
+        assert_eq!(rw("SELECT ? -- 尾注释 ?"), "SELECT $1 -- 尾注释 ?");
     }
 
     #[test]
-    fn 块注释里的问号不动() {
-        assert_eq!(改("SELECT /* ? 注释 */ ?"), "SELECT /* ? 注释 */ $1");
+    fn test_qmark_in_block_comment_ignored() {
+        assert_eq!(rw("SELECT /* ? 注释 */ ?"), "SELECT /* ? 注释 */ $1");
     }
 
     #[test]
-    fn 嵌套块注释() {
+    fn test_nested_block_comment() {
         assert_eq!(
-            改("SELECT /* 外 /* 内 ? */ 还在注释里 ? */ ?"),
+            rw("SELECT /* 外 /* 内 ? */ 还在注释里 ? */ ?"),
             "SELECT /* 外 /* 内 ? */ 还在注释里 ? */ $1"
         );
     }
 
     #[test]
-    fn 除号不会被当成块注释() {
+    fn test_slash_not_block_comment() {
         assert_eq!(
-            改("SELECT a / b WHERE id = ?"),
+            rw("SELECT a / b WHERE id = ?"),
             "SELECT a / b WHERE id = $1"
         );
     }
 
     #[test]
-    fn 减号不会被当成行注释() {
+    fn test_minus_not_line_comment() {
         assert_eq!(
-            改("SELECT a - b WHERE id = ?"),
+            rw("SELECT a - b WHERE id = ?"),
             "SELECT a - b WHERE id = $1"
         );
     }
@@ -488,121 +491,121 @@ mod tests {
     // ── 美元引用串 ────────────────────────────────────────
 
     #[test]
-    fn 无标签美元引用() {
+    fn test_untagged_dollar_quote() {
         assert_eq!(
-            改("SELECT $$里面 ? 不改$$, ?"),
+            rw("SELECT $$里面 ? 不改$$, ?"),
             "SELECT $$里面 ? 不改$$, $1"
         );
     }
 
     #[test]
-    fn 带标签美元引用可内含双美元() {
+    fn test_tagged_dollar_quote_inner_dollars() {
         assert_eq!(
-            改("DO $体$ BEGIN 随便 ? $$ 也不改 END $体$; SELECT ?"),
+            rw("DO $体$ BEGIN 随便 ? $$ 也不改 END $体$; SELECT ?"),
             "DO $体$ BEGIN 随便 ? $$ 也不改 END $体$; SELECT $1"
         );
     }
 
     #[test]
-    fn 孤立美元号原样保留() {
-        assert_eq!(改("SELECT '¥' || $ , ?"), "SELECT '¥' || $ , $1");
+    fn test_lone_dollar_preserved() {
+        assert_eq!(rw("SELECT '¥' || $ , ?"), "SELECT '¥' || $ , $1");
     }
 
     // ── jsonb 运算符 ──────────────────────────────────────
 
     #[test]
-    fn 双问号转义成字面问号() {
+    fn test_double_qmark_escaped() {
         assert_eq!(
-            改("SELECT * FROM t WHERE 配置 ?? 'key' AND id = ?"),
+            rw("SELECT * FROM t WHERE 配置 ?? 'key' AND id = ?"),
             "SELECT * FROM t WHERE 配置 ? 'key' AND id = $1"
         );
     }
 
     #[test]
-    fn 双问号竖线与与号() {
+    fn test_double_qmark_pipe_and_amp() {
         assert_eq!(
-            改("WHERE 配置 ??| ARRAY['a'] AND id = ?"),
+            rw("WHERE 配置 ??| ARRAY['a'] AND id = ?"),
             "WHERE 配置 ?| ARRAY['a'] AND id = $1"
         );
         assert_eq!(
-            改("WHERE 配置 ??& ARRAY['a'] AND id = ?"),
+            rw("WHERE 配置 ??& ARRAY['a'] AND id = ?"),
             "WHERE 配置 ?& ARRAY['a'] AND id = $1"
         );
     }
 
     #[test]
-    fn 裸的问号竖线报错() {
-        let 错 = 改写为PG占位符("WHERE 配置 ?| ARRAY['a']").unwrap_err();
+    fn test_bare_qmark_pipe_errors() {
+        let 错 = rewrite_to_pg_placeholders("WHERE 配置 ?| ARRAY['a']").unwrap_err();
         assert!(错.contains("jsonb"), "{}", 错);
         assert!(错.contains("??|"), "{}", 错);
     }
 
     #[test]
-    fn 裸的问号与号报错() {
-        assert!(改写为PG占位符("WHERE 配置 ?& ARRAY['a']").is_err());
+    fn test_bare_qmark_amp_errors() {
+        assert!(rewrite_to_pg_placeholders("WHERE 配置 ?& ARRAY['a']").is_err());
     }
 
     #[test]
-    fn jsonpath存在运算符原样且不占序号() {
+    fn test_jsonpath_exists_op() {
         assert_eq!(
-            改("SELECT * FROM t WHERE 数据 @? '$.a' AND id = ?"),
+            rw("SELECT * FROM t WHERE 数据 @? '$.a' AND id = ?"),
             "SELECT * FROM t WHERE 数据 @? '$.a' AND id = $1"
         );
     }
 
     #[test]
-    fn 三个问号是转义加占位符() {
+    fn test_triple_qmark() {
         // ?? 先吃掉两个还原成字面 ?，剩下一个是占位符
-        assert_eq!(改("???"), "?$1");
+        assert_eq!(rw("???"), "?$1");
     }
 
     #[test]
-    fn 连续两个问号不会变成两个占位符() {
+    fn test_double_qmark_not_two_params() {
         // 两个相邻占位符在任何方言里都得有分隔符，所以 ?? 只可能是转义
-        assert_eq!(改("??"), "?");
-        assert_eq!(改("?,?"), "$1,$2");
+        assert_eq!(rw("??"), "?");
+        assert_eq!(rw("?,?"), "$1,$2");
     }
 
     // ── 混用与错误 ────────────────────────────────────────
 
     #[test]
-    fn 混用美元占位符与问号报错() {
-        let 错 = 改写为PG占位符("WHERE a = $1 AND b = ?").unwrap_err();
+    fn test_mixed_dollar_and_qmark_errors() {
+        let 错 = rewrite_to_pg_placeholders("WHERE a = $1 AND b = ?").unwrap_err();
         assert!(错.contains("混用"), "{}", 错);
     }
 
     #[test]
-    fn 未闭合字符串报错() {
-        assert!(改写为PG占位符("SELECT 'abc WHERE id = ?").is_err());
+    fn test_unclosed_string_errors() {
+        assert!(rewrite_to_pg_placeholders("SELECT 'abc WHERE id = ?").is_err());
     }
 
     #[test]
-    fn 未闭合双引号标识符报错() {
-        assert!(改写为PG占位符(r#"SELECT "abc WHERE id = ?"#).is_err());
+    fn test_unclosed_double_quote_errors() {
+        assert!(rewrite_to_pg_placeholders(r#"SELECT "abc WHERE id = ?"#).is_err());
     }
 
     #[test]
-    fn 未闭合块注释报错() {
-        assert!(改写为PG占位符("SELECT /* 注释 WHERE id = ?").is_err());
+    fn test_unclosed_block_comment_errors() {
+        assert!(rewrite_to_pg_placeholders("SELECT /* 注释 WHERE id = ?").is_err());
     }
 
     #[test]
-    fn 未闭合美元引用报错() {
-        assert!(改写为PG占位符("DO $体$ BEGIN ? END; SELECT ?").is_err());
+    fn test_unclosed_dollar_quote_errors() {
+        assert!(rewrite_to_pg_placeholders("DO $体$ BEGIN ? END; SELECT ?").is_err());
     }
 
     // ── 类型转换与综合 ────────────────────────────────────
 
     #[test]
-    fn 类型转换双冒号不受影响() {
+    fn test_pg_typecast_unaffected() {
         assert_eq!(
-            改("SELECT a::text FROM t WHERE b::int = ? AND c = ?::text"),
+            rw("SELECT a::text FROM t WHERE b::int = ? AND c = ?::text"),
             "SELECT a::text FROM t WHERE b::int = $1 AND c = $2::text"
         );
     }
 
     #[test]
-    fn 综合场景() {
+    fn test_combined_scenario() {
         let 原 = "-- 取用户卡片 ?\n\
                   SELECT c.\"标?题\", c.数据 @? '$.封面', 'it''s ? ok' AS 备注\n\
                   FROM 卡片 c /* 注释 /* 嵌套 ? */ 仍在注释 */\n\
@@ -613,31 +616,31 @@ mod tests {
                     FROM 卡片 c /* 注释 /* 嵌套 ? */ 仍在注释 */\n\
                     WHERE c.用户id = $1 AND c.配置 ? 'vip' AND c.标签 = ANY($2)\n\
                     ORDER BY c.创建时间 DESC LIMIT $3 OFFSET $4";
-        let (改写后, 个数) = 改写为PG占位符并计数(原).unwrap();
+        let (改写后, 个数) = rewrite_to_pg_placeholders_counted(原).unwrap();
         assert_eq!(改写后, 期望);
         assert_eq!(个数, 4);
     }
 
     #[test]
-    fn 现有应用里的真实语句() {
+    fn test_real_app_queries() {
         // 取自 项目/ 下应用的常见写法
         assert_eq!(
-            改("INSERT INTO 会话 (会话id, 用户id, 过期时间) VALUES (?, ?, ?) ON CONFLICT (会话id) DO UPDATE SET 过期时间 = ?"),
+            rw("INSERT INTO 会话 (会话id, 用户id, 过期时间) VALUES (?, ?, ?) ON CONFLICT (会话id) DO UPDATE SET 过期时间 = ?"),
             "INSERT INTO 会话 (会话id, 用户id, 过期时间) VALUES ($1, $2, $3) ON CONFLICT (会话id) DO UPDATE SET 过期时间 = $4"
         );
         assert_eq!(
-            改("DELETE FROM 会话 WHERE 用户id = ?"),
+            rw("DELETE FROM 会话 WHERE 用户id = ?"),
             "DELETE FROM 会话 WHERE 用户id = $1"
         );
         assert_eq!(
-            改("SELECT * FROM 动作 WHERE 部位 LIKE ? ORDER BY id LIMIT ?"),
+            rw("SELECT * FROM 动作 WHERE 部位 LIKE ? ORDER BY id LIMIT ?"),
             "SELECT * FROM 动作 WHERE 部位 LIKE $1 ORDER BY id LIMIT $2"
         );
     }
 
     #[test]
-    fn 超过九个参数编号正确() {
-        let 改写后 = 改(&"?,".repeat(12));
+    fn test_more_than_nine_params() {
+        let 改写后 = rw(&"?,".repeat(12));
         assert!(改写后.starts_with("$1,$2,"), "{}", 改写后);
         assert!(改写后.contains("$10,$11,$12,"), "{}", 改写后);
     }

@@ -38,7 +38,7 @@ extern "C" fn handler(_sig: c_int) {
     for slot in LISTENER_FDS.iter() {
         let fd = slot.load(Ordering::SeqCst);
         if fd >= 0 {
-            关停套接字(fd);
+            shutdown_socket(fd);
         }
     }
 }
@@ -46,7 +46,7 @@ extern "C" fn handler(_sig: c_int) {
 /// 对一个原始套接字做双向 shutdown，唤醒阻塞的 accept()。
 #[cfg(unix)]
 #[inline]
-fn 关停套接字(fd: i32) {
+fn shutdown_socket(fd: i32) {
     unsafe {
         libc::shutdown(fd, libc::SHUT_RDWR);
     }
@@ -56,7 +56,7 @@ fn 关停套接字(fd: i32) {
 /// SD_BOTH = 2；SOCKET 句柄保证可用 32 位表示，i32 → u32 → usize 还原无损。
 #[cfg(windows)]
 #[inline]
-fn 关停套接字(sock: i32) {
+fn shutdown_socket(sock: i32) {
     #[link(name = "ws2_32")]
     extern "system" {
         fn shutdown(s: usize, how: i32) -> i32;

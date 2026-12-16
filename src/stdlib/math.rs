@@ -486,14 +486,14 @@ impl MathModule {
                     result = format!(
                         "{}{}{}",
                         segment_result,
-                        self.大单位(large_unit_index),
+                        self.test_large_units(large_unit_index),
                         result
                     );
                 } else {
                     result = format!("{}{}", segment_result, result);
                 }
             } else if !result.is_empty() && large_unit_index > 0 {
-                result = format!("{}{}", self.大单位(large_unit_index), result);
+                result = format!("{}{}", self.test_large_units(large_unit_index), result);
             }
 
             num /= 10000;
@@ -504,7 +504,7 @@ impl MathModule {
     }
 
     /// 万/亿/兆：段序号 0 是「个位段」，没有单位；超出表长也返回空
-    fn 大单位(&self, 段序号: usize) -> String {
+    fn test_large_units(&self, 段序号: usize) -> String {
         if 段序号 == 0 {
             return String::new();
         }

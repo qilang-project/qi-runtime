@@ -49,7 +49,7 @@ extern "C" {
 
 /// 平台差异只收在这一处，上面 qi_exc_setjmp 保持一个签名。
 #[inline(always)]
-unsafe fn 平台setjmp(buf: *mut u8) -> i32 {
+unsafe fn platform_setjmp(buf: *mut u8) -> i32 {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         _setjmp(buf, std::ptr::null_mut())
@@ -194,7 +194,7 @@ fn top_frame() -> Option<*mut u8> {
 #[no_mangle]
 #[inline(never)]
 pub unsafe extern "C" fn qi_exc_setjmp(buf: *mut u8) -> i32 {
-    平台setjmp(buf)
+    platform_setjmp(buf)
 }
 
 /// 分配一个 jmp_buf 大小的缓冲，push 到 thread-local 栈，返回缓冲指针。
@@ -204,16 +204,16 @@ pub extern "C" fn qi_exc_alloc_frame() -> *mut u8 {
     // **必须 16 字节对齐**：Windows x64 的 jmp_buf 里要存 xmm6-xmm15，
     // setjmp 用 movaps 写，地址没对齐直接 #GP。Vec<u8> 只保证 1 字节对齐，
     // 实践中大块分配通常够，但"通常"在这儿不算数。
-    let ptr = unsafe { std::alloc::alloc_zeroed(帧布局()) };
+    let ptr = unsafe { std::alloc::alloc_zeroed(frame_layout()) };
     if ptr.is_null() {
-        std::alloc::handle_alloc_error(帧布局());
+        std::alloc::handle_alloc_error(frame_layout());
     }
     push_frame(ptr);
     ptr
 }
 
 #[inline]
-fn 帧布局() -> std::alloc::Layout {
+fn frame_layout() -> std::alloc::Layout {
     std::alloc::Layout::from_size_align(JMP_BUF_SIZE, 16).expect("jmp_buf layout")
 }
 
@@ -221,7 +221,7 @@ fn 帧布局() -> std::alloc::Layout {
 #[no_mangle]
 pub extern "C" fn qi_exc_pop() {
     if let Some(ptr) = pop_frame_ptr() {
-        unsafe { std::alloc::dealloc(ptr, 帧布局()) }
+        unsafe { std::alloc::dealloc(ptr, frame_layout()) }
     }
 }
 
@@ -323,7 +323,7 @@ pub(crate) fn run_catching_qi_exception(
     EXC_STACK.with(|s| {
         let mut stack = s.borrow_mut();
         for ptr in stack.drain(..) {
-            unsafe { std::alloc::dealloc(ptr, 帧布局()) };
+            unsafe { std::alloc::dealloc(ptr, frame_layout()) };
         }
         *stack = saved_stack;
     });
@@ -340,7 +340,7 @@ fn run_catching_inner(
     let mut buf = StackJmpBuf([0u8; JMP_BUF_SIZE]);
     let ptr = buf.0.as_mut_ptr();
     push_frame(ptr);
-    let rc = unsafe { 平台setjmp(ptr) };
+    let rc = unsafe { platform_setjmp(ptr) };
     if rc == 0 {
         f(arg);
     }
