@@ -387,10 +387,39 @@ impl LLM会话 {
         }
     }
 
+    fn dynamic_system(&self) -> Option<&str> {
+        self.配置
+            .get("system_dynamic")
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn cancel_token_handle(&self) -> Option<i64> {
+        self.配置
+            .get("cancel_token")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&h| h > 0)
+    }
+
     /// OpenAI chat completions 形状（现状路径，字段与插入顺序保持不变——磁带键稳定）。
     fn 构建OpenAI请求体(
-        &self, 消息列表: Vec<Value>, 流式: bool, 使用工具: bool
+        &self, mut 消息列表: Vec<Value>, 流式: bool, 使用工具: bool
     ) -> Value {
+        if let Some(dyn_sys) = self.dynamic_system() {
+            let has_sys = 消息列表
+                .first()
+                .and_then(|m| m.get("role"))
+                .and_then(|r| r.as_str())
+                == Some("system");
+            if has_sys {
+                if let Some(existing) = 消息列表[0].get("content").and_then(|c| c.as_str()) {
+                    let merged = format!("{}\n\n{}", existing, dyn_sys);
+                    消息列表[0]["content"] = json!(merged);
+                }
+            } else {
+                消息列表.insert(0, json!({ "role": "system", "content": dyn_sys }));
+            }
+        }
         let mut 请求体 = json!({
             "model": self.模型,
             "messages": 消息列表,
@@ -455,8 +484,27 @@ impl LLM会话 {
                 .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(0.7),
         });
-        if let Some(s) = 系统 {
-            if !s.is_empty() {
+        let static_sys = 系统.as_deref().filter(|s| !s.is_empty());
+        let dyn_sys = self.dynamic_system();
+        match (static_sys, dyn_sys) {
+            (Some(s), Some(d)) => {
+                if 开缓存 {
+                    请求体["system"] = json!([
+                        {
+                            "type": "text",
+                            "text": s,
+                            "cache_control": {"type": "ephemeral"}
+                        },
+                        {
+                            "type": "text",
+                            "text": d
+                        }
+                    ]);
+                } else {
+                    请求体["system"] = json!(format!("{}\n\n{}", s, d));
+                }
+            }
+            (Some(s), None) => {
                 if 开缓存 {
                     请求体["system"] = json!([{
                         "type": "text",
@@ -467,6 +515,10 @@ impl LLM会话 {
                     请求体["system"] = json!(s);
                 }
             }
+            (None, Some(d)) => {
+                请求体["system"] = json!(d);
+            }
+            (None, None) => {}
         }
         if 流式 {
             请求体["stream"] = json!(true);
@@ -612,10 +664,17 @@ impl LLM会话 {
                     .unwrap_or(2000),
             },
         });
-        if let Some(s) = 系统 {
-            if !s.is_empty() {
-                请求体["systemInstruction"] = json!({"parts": [{"text": s}]});
-            }
+        let combined_sys = match (
+            系统.as_deref().filter(|s| !s.is_empty()),
+            self.dynamic_system(),
+        ) {
+            (Some(s), Some(d)) => Some(format!("{}\n\n{}", s, d)),
+            (Some(s), None) => Some(s.to_string()),
+            (None, Some(d)) => Some(d.to_string()),
+            (None, None) => None,
+        };
+        if let Some(s) = combined_sys {
+            请求体["systemInstruction"] = json!({"parts": [{"text": s}]});
         }
         if 使用工具 && !self.工具列表.is_empty() {
             let 声明: Vec<Value> = self
@@ -742,16 +801,32 @@ impl LLM会话 {
     /// anthropic: x-api-key: <key> + anthropic-version: 2023-06-01
     /// gemini: x-goog-api-key: <key>
     fn 发送请求体(&self, 请求体: Value) -> Result<reqwest::blocking::Response, String> {
+        let mut timeout = std::time::Duration::from_secs(
+            self.配置
+                .get("timeout_secs")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(180),
+        );
+        if let Some(tok) = self.cancel_token_handle() {
+            if crate::stdlib::cancel_ffi::is_token_cancelled(tok) {
+                let reason = crate::stdlib::cancel_ffi::token_reason(tok);
+                return Err(format!("请求已取消: {}", reason));
+            }
+            if let Some(rem_ms) = crate::stdlib::cancel_ffi::token_remaining_ms(tok) {
+                if rem_ms == 0 {
+                    return Err("请求已取消: timeout".to_string());
+                }
+                let rem = std::time::Duration::from_millis(rem_ms);
+                if rem < timeout {
+                    timeout = rem;
+                }
+            }
+        }
         // reqwest blocking Client::new() 默认 30s 总超时 —— reasoning 模型答长问题
         // 轻松超过（症状：error sending request）。默认放宽到 180s，可用
         // 设置配置(会话, "timeout_secs", "N") 调整。
-        let 超时秒 = self
-            .配置
-            .get("timeout_secs")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(180);
         let 客户端 = crate::io::tls_client::http客户端()
-            .timeout(std::time::Duration::from_secs(超时秒))
+            .timeout(timeout)
             .build()
             .map_err(|e| format!("HTTP客户端构建失败: {}", e))?;
         let mut 请求构建器 = 客户端
@@ -1165,6 +1240,7 @@ struct LLM流 {
     // 进 录制块，关流且读尽时整体落盘（见 流式磁带落盘）。回放流两者都不用。
     磁带键: Option<String>,
     录制块: Vec<String>,
+    cancel_token: Option<i64>,
 }
 
 impl LLM流 {
@@ -1188,6 +1264,7 @@ impl LLM流 {
             工具分块: Vec::new(),
             磁带键: None,
             录制块: Vec::new(),
+            cancel_token: None,
         }
     }
 
@@ -1211,6 +1288,13 @@ impl LLM流 {
 
     fn 读取下个片段(&mut self) -> Result<Option<String>, String> {
         loop {
+            if self
+                .cancel_token
+                .is_some_and(crate::stdlib::cancel_ffi::is_token_cancelled)
+            {
+                self.完成 = true;
+                return Ok(None);
+            }
             if let Some(片段) = self.待返回.pop_front() {
                 self.累计.push_str(&片段);
                 if self.磁带键.is_some() {
@@ -1606,6 +1690,15 @@ fn 处理OpenAI事件(流: &Arc<可靠流>, 数据: &str, 已完成选择: &mut 
 }
 
 fn 运行可靠流工作线程(流: Arc<可靠流>, 会话: LLM会话, 请求体: Value) {
+    let cancel_tok = 会话.cancel_token_handle();
+    if let Some(tok) = cancel_tok {
+        if crate::stdlib::cancel_ffi::is_token_cancelled(tok) {
+            流.已取消.store(true, Ordering::Release);
+            let reason = crate::stdlib::cancel_ffi::token_reason(tok);
+            流.发送事件("cancelled", json!({"reason": reason}), Some("cancelled"));
+            return;
+        }
+    }
     let mut 响应 = match 会话.发送请求体(请求体) {
         Ok(v) => v,
         Err(e) => {
@@ -1629,6 +1722,14 @@ fn 运行可靠流工作线程(流: Arc<可靠流>, 会话: LLM会话, 请求体
     loop {
         if 流.已取消.load(Ordering::Acquire) {
             return;
+        }
+        if let Some(tok) = cancel_tok {
+            if crate::stdlib::cancel_ffi::is_token_cancelled(tok) {
+                流.已取消.store(true, Ordering::Release);
+                let reason = crate::stdlib::cancel_ffi::token_reason(tok);
+                流.发送事件("cancelled", json!({"reason": reason}), Some("cancelled"));
+                return;
+            }
         }
         let mut 字节 = [0u8; 4096];
         let 数量 = match 响应.read(&mut 字节) {
@@ -1797,17 +1898,21 @@ fn 打开流带磁带(
     let 缓存 = 环境开(&["QI_LLM_CACHE"]);
     let 录制 = 环境开(&["QI_LLM_RECORD"]);
 
+    if let Some(tok) = 会话.cancel_token_handle() {
+        if crate::stdlib::cancel_ffi::is_token_cancelled(tok) {
+            return Err(format!(
+                "请求已取消: {}",
+                crate::stdlib::cancel_ffi::token_reason(tok)
+            ));
+        }
+    }
+
     if 回放 || 缓存 {
         if let Some(值) = 磁带::取兼容(&请求体, "stream:") {
             let (块列表, 工具调用) = 解析流式磁带值(&值);
-            return Ok(LLM流::创建回放(
-                会话句柄,
-                提示,
-                块列表,
-                工具调用,
-                带工具,
-                是续传,
-            ));
+            let mut 流 = LLM流::创建回放(会话句柄, 提示, 块列表, 工具调用, 带工具, 是续传);
+            流.cancel_token = 会话.cancel_token_handle();
+            return Ok(流);
         }
         if 回放 {
             return Err(format!(
@@ -1820,6 +1925,7 @@ fn 打开流带磁带(
 
     let 响应 = 会话.发送请求体(请求体)?;
     let mut 流 = LLM流::创建(会话句柄, 提示, Some(响应), 带工具, 是续传);
+    流.cancel_token = 会话.cancel_token_handle();
     if 录制 || 缓存 {
         流.磁带键 = Some(键);
     }
@@ -4781,5 +4887,68 @@ mod tests {
             }
         }));
         assert_eq!(o.last_cache, (80, 0));
+    }
+
+    #[test]
+    fn anthropic_split_system_dynamic_preserves_cache_block() {
+        let mut s = 建会话("anthropic");
+        s.配置.insert("system".into(), "Static rules.".into());
+        s.配置
+            .insert("system_dynamic".into(), "Current time: 2026-12-16".into());
+        s.配置.insert("prompt_cache".into(), "1".into());
+        let body = s.构建请求体("hi", false, false);
+        let blocks = body["system"].as_array().expect("system should be array");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], "Static rules.");
+        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(blocks[1]["text"], "Current time: 2026-12-16");
+        assert!(blocks[1].get("cache_control").is_none());
+
+        // Without prompt_cache, static + dynamic join cleanly
+        s.配置.insert("prompt_cache".into(), "0".into());
+        let body2 = s.构建请求体("hi", false, false);
+        assert_eq!(body2["system"], "Static rules.\n\nCurrent time: 2026-12-16");
+    }
+
+    #[test]
+    fn openai_and_gemini_append_system_dynamic_at_suffix() {
+        let mut o = 建会话("openai");
+        o.配置.insert("system".into(), "Static prefix.".into());
+        o.配置
+            .insert("system_dynamic".into(), "Turn context.".into());
+        let obody = o.构建请求体("hi", false, false);
+        assert_eq!(obody["messages"][0]["role"], "system");
+        assert_eq!(
+            obody["messages"][0]["content"],
+            "Static prefix.\n\nTurn context."
+        );
+
+        let mut g = 建会话("gemini");
+        g.配置.insert("system".into(), "Static prefix.".into());
+        g.配置
+            .insert("system_dynamic".into(), "Turn context.".into());
+        let gbody = g.构建请求体("hi", false, false);
+        assert_eq!(
+            gbody["systemInstruction"]["parts"][0]["text"],
+            "Static prefix.\n\nTurn context."
+        );
+    }
+
+    #[test]
+    fn send_request_aborts_immediately_when_cancel_token_triggered() {
+        use crate::stdlib::cancel_ffi::{qi_cancel_free, qi_cancel_new, qi_cancel_trigger};
+        use std::ffi::CString;
+
+        let tok = qi_cancel_new();
+        let reason = CString::new("user_cancelled").unwrap();
+        assert_eq!(qi_cancel_trigger(tok, reason.as_ptr()), 1);
+
+        let mut s = 建会话("openai");
+        s.配置.insert("cancel_token".into(), tok.to_string());
+        let body = s.构建请求体("hello", false, false);
+        let err = s.发送请求体(body).unwrap_err();
+        assert!(err.contains("请求已取消"), "unexpected err: {err}");
+        assert!(err.contains("user_cancelled"), "unexpected err: {err}");
+        assert_eq!(qi_cancel_free(tok), 1);
     }
 }

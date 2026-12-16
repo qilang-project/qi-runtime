@@ -5,6 +5,7 @@
 //! and type conversions with comprehensive Chinese language support.
 
 pub mod bytes_ffi;
+pub mod cancel_ffi;
 pub mod cli_ffi;
 pub mod closure_ffi;
 pub mod compress_ffi;

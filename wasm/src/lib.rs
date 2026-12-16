@@ -58,6 +58,8 @@ pub mod stdlib {
     // ── 纯计算 ──────────────────────────────────────────────────────
     #[path = "../../../src/stdlib/bytes_ffi.rs"]
     pub mod bytes_ffi;
+    #[path = "../../../src/stdlib/cancel_ffi.rs"]
+    pub mod cancel_ffi;
     #[path = "../../../src/stdlib/closure_ffi.rs"]
     pub mod closure_ffi;
     #[path = "../../../src/stdlib/compress_ffi.rs"]
