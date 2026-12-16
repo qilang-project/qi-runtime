@@ -27,23 +27,23 @@ use std::sync::Mutex;
 /// 一条元数据：中文原名 + 可读描述（函数签名文本 / 字段列表 / 变体列表）。
 #[derive(Clone)]
 struct ReflectEntry {
-    名: String,
-    描述: String,
+    nm: String,
+    description: String,
 }
 
 #[derive(Default)]
 struct ReflectRegistry {
-    函数: Vec<ReflectEntry>,
-    结构体: Vec<ReflectEntry>,
-    枚举: Vec<ReflectEntry>,
+    func: Vec<ReflectEntry>,
+    struct_val: Vec<ReflectEntry>,
+    enum_val: Vec<ReflectEntry>,
 }
 
 // 进程级唯一注册表。global_ctors / main 序言在单线程启动阶段写入；
 // 之后多协程只读查询。Mutex 足够（写在前、读在后，无热路径争用）。
 static REGISTRY: Mutex<ReflectRegistry> = Mutex::new(ReflectRegistry {
-    函数: Vec::new(),
-    结构体: Vec::new(),
-    枚举: Vec::new(),
+    func: Vec::new(),
+    struct_val: Vec::new(),
+    enum_val: Vec::new(),
 });
 
 fn read_c_string(p: *const c_char) -> Option<String> {
@@ -54,11 +54,11 @@ fn read_c_string(p: *const c_char) -> Option<String> {
 }
 
 /// 幂等去重登记：同名（+同类）只记一次。热重载 / 重复编译单元不会灌重。
-fn register(表: &mut Vec<ReflectEntry>, 名: String, 描述: String) {
-    if 表.iter().any(|it| it.名 == 名) {
+fn register(table: &mut Vec<ReflectEntry>, nm: String, description: String) {
+    if table.iter().any(|it| it.nm == nm) {
         return;
     }
-    表.push(ReflectEntry { 名, 描述 });
+    table.push(ReflectEntry { nm, description });
 }
 
 // ============================================================================
@@ -70,7 +70,7 @@ fn register(表: &mut Vec<ReflectEntry>, 名: String, 描述: String) {
 pub extern "C" fn qi_reflect_register_function(name: *const c_char, signature: *const c_char) {
     if let (Some(n), Some(s)) = (read_c_string(name), read_c_string(signature)) {
         if let Ok(mut r) = REGISTRY.lock() {
-            register(&mut r.函数, n, s);
+            register(&mut r.func, n, s);
         }
     }
 }
@@ -80,7 +80,7 @@ pub extern "C" fn qi_reflect_register_function(name: *const c_char, signature: *
 pub extern "C" fn qi_reflect_register_struct(name: *const c_char, fields: *const c_char) {
     if let (Some(n), Some(f)) = (read_c_string(name), read_c_string(fields)) {
         if let Ok(mut r) = REGISTRY.lock() {
-            register(&mut r.结构体, n, f);
+            register(&mut r.struct_val, n, f);
         }
     }
 }
@@ -90,7 +90,7 @@ pub extern "C" fn qi_reflect_register_struct(name: *const c_char, fields: *const
 pub extern "C" fn qi_reflect_register_enum(name: *const c_char, variants: *const c_char) {
     if let (Some(n), Some(v)) = (read_c_string(name), read_c_string(variants)) {
         if let Ok(mut r) = REGISTRY.lock() {
-            register(&mut r.枚举, n, v);
+            register(&mut r.enum_val, n, v);
         }
     }
 }
@@ -102,31 +102,31 @@ pub extern "C" fn qi_reflect_register_enum(name: *const c_char, variants: *const
 /// 用一组名字构建一个 Qi `数组<字符串>`：
 /// 堆布局 `[len@0, str0@1, str1@2, ...]`，本体经 qi_obj_alloc（rc=1），
 /// 每个元素是新分配的 Qi RC 串（rc=1）。与 codegen 数组表示一致。
-fn build_string_array(项: &[String]) -> *mut u8 {
-    let n = 项.len();
+fn build_string_array(item: &[String]) -> *mut u8 {
+    let n = item.len();
     let base = qi_obj_alloc(((n + 1) * 8) as i64);
     if base.is_null() {
         return base;
     }
     unsafe {
-        let 槽 = base as *mut i64;
-        *槽 = n as i64; // 长度头
-        for (i, s) in 项.iter().enumerate() {
+        let slot = base as *mut i64;
+        *slot = n as i64; // 长度头
+        for (i, s) in item.iter().enumerate() {
             let sp = rc_cstr_from_str(s);
-            *槽.add(i + 1) = sp as i64;
+            *slot.add(i + 1) = sp as i64;
         }
     }
     base
 }
 
-fn names(表: &[ReflectEntry]) -> Vec<String> {
-    表.iter().map(|it| it.名.clone()).collect()
+fn names(table: &[ReflectEntry]) -> Vec<String> {
+    table.iter().map(|it| it.nm.clone()).collect()
 }
 
 /// 所有用户函数名 —— 返回 `数组<字符串>`。AI Agent 自省「有哪些工具」的入口。
 #[no_mangle]
 pub extern "C" fn qi_reflect_function_list() -> *mut u8 {
-    let names = REGISTRY.lock().map(|r| names(&r.函数)).unwrap_or_default();
+    let names = REGISTRY.lock().map(|r| names(&r.func)).unwrap_or_default();
     build_string_array(&names)
 }
 
@@ -135,7 +135,7 @@ pub extern "C" fn qi_reflect_function_list() -> *mut u8 {
 pub extern "C" fn qi_reflect_struct_list() -> *mut u8 {
     let names = REGISTRY
         .lock()
-        .map(|r| names(&r.结构体))
+        .map(|r| names(&r.struct_val))
         .unwrap_or_default();
     build_string_array(&names)
 }
@@ -143,62 +143,65 @@ pub extern "C" fn qi_reflect_struct_list() -> *mut u8 {
 /// 所有枚举名 —— 返回 `数组<字符串>`。
 #[no_mangle]
 pub extern "C" fn qi_reflect_enum_list() -> *mut u8 {
-    let names = REGISTRY.lock().map(|r| names(&r.枚举)).unwrap_or_default();
+    let names = REGISTRY
+        .lock()
+        .map(|r| names(&r.enum_val))
+        .unwrap_or_default();
     build_string_array(&names)
 }
 
 /// 某函数的签名文本（"参数类型... -> 返回类型"）；无此函数返回空串。
 #[no_mangle]
 pub extern "C" fn qi_reflect_function_signature(name: *const c_char) -> *mut c_char {
-    let 名 = match read_c_string(name) {
+    let nm = match read_c_string(name) {
         Some(n) => n,
         None => return rc_cstr_from_str(""),
     };
-    let 描述 = REGISTRY
+    let description = REGISTRY
         .lock()
         .ok()
         .and_then(|r| {
-            r.函数
+            r.func
                 .iter()
-                .find(|it| it.名 == 名)
-                .map(|it| it.描述.clone())
+                .find(|it| it.nm == nm)
+                .map(|it| it.description.clone())
         })
         .unwrap_or_default();
-    rc_cstr_from_str(&描述)
+    rc_cstr_from_str(&description)
 }
 
 /// 某结构体的字段描述（"字段:类型, ..."）；无此结构体返回空串。
 #[no_mangle]
 pub extern "C" fn qi_reflect_struct_fields(name: *const c_char) -> *mut c_char {
-    let 名 = match read_c_string(name) {
+    let nm = match read_c_string(name) {
         Some(n) => n,
         None => return rc_cstr_from_str(""),
     };
-    let 描述 = REGISTRY
+    let description = REGISTRY
         .lock()
         .ok()
         .and_then(|r| {
-            r.结构体
+            r.struct_val
                 .iter()
-                .find(|it| it.名 == 名)
-                .map(|it| it.描述.clone())
+                .find(|it| it.nm == nm)
+                .map(|it| it.description.clone())
         })
         .unwrap_or_default();
-    rc_cstr_from_str(&描述)
+    rc_cstr_from_str(&description)
 }
 
 /// 是否存在某用户函数（1 = 是，0 = 否）。
 #[no_mangle]
 pub extern "C" fn qi_reflect_has_function(name: *const c_char) -> i64 {
-    let 名 = match read_c_string(name) {
+    let nm = match read_c_string(name) {
         Some(n) => n,
         None => return 0,
     };
-    let 有 = REGISTRY
+    let has_val = REGISTRY
         .lock()
-        .map(|r| r.函数.iter().any(|it| it.名 == 名))
+        .map(|r| r.func.iter().any(|it| it.nm == nm))
         .unwrap_or(false);
-    if 有 {
+    if has_val {
         1
     } else {
         0
@@ -208,7 +211,7 @@ pub extern "C" fn qi_reflect_has_function(name: *const c_char) -> i64 {
 /// 用户函数个数（配合 qi_reflect_function_name 做索引遍历）。
 #[no_mangle]
 pub extern "C" fn qi_reflect_function_count() -> i64 {
-    REGISTRY.lock().map(|r| r.函数.len() as i64).unwrap_or(0)
+    REGISTRY.lock().map(|r| r.func.len() as i64).unwrap_or(0)
 }
 
 /// 第 i 个用户函数名（越界返回空串）。
@@ -217,7 +220,7 @@ pub extern "C" fn qi_reflect_function_name(i: i64) -> *mut c_char {
     let s = REGISTRY
         .lock()
         .ok()
-        .and_then(|r| r.函数.get(i as usize).map(|it| it.名.clone()))
+        .and_then(|r| r.func.get(i as usize).map(|it| it.nm.clone()))
         .unwrap_or_default();
     rc_cstr_from_str(&s)
 }
@@ -225,7 +228,10 @@ pub extern "C" fn qi_reflect_function_name(i: i64) -> *mut c_char {
 /// 结构体个数。
 #[no_mangle]
 pub extern "C" fn qi_reflect_struct_count() -> i64 {
-    REGISTRY.lock().map(|r| r.结构体.len() as i64).unwrap_or(0)
+    REGISTRY
+        .lock()
+        .map(|r| r.struct_val.len() as i64)
+        .unwrap_or(0)
 }
 
 /// 第 i 个结构体名（越界返回空串）。
@@ -234,7 +240,7 @@ pub extern "C" fn qi_reflect_struct_name(i: i64) -> *mut c_char {
     let s = REGISTRY
         .lock()
         .ok()
-        .and_then(|r| r.结构体.get(i as usize).map(|it| it.名.clone()))
+        .and_then(|r| r.struct_val.get(i as usize).map(|it| it.nm.clone()))
         .unwrap_or_default();
     rc_cstr_from_str(&s)
 }
@@ -272,10 +278,10 @@ mod tests {
         let arr = build_string_array(&items);
         assert!(!arr.is_null());
         unsafe {
-            let 槽 = arr as *const i64;
-            assert_eq!(*槽, 2); // 长度头
-            let s0 = *槽.add(1) as *const c_char;
-            let s1 = *槽.add(2) as *const c_char;
+            let slot = arr as *const i64;
+            assert_eq!(*slot, 2); // 长度头
+            let s0 = *slot.add(1) as *const c_char;
+            let s1 = *slot.add(2) as *const c_char;
             assert_eq!(CStr::from_ptr(s0).to_string_lossy(), "甲");
             assert_eq!(CStr::from_ptr(s1).to_string_lossy(), "乙");
         }

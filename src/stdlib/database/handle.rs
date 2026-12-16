@@ -20,29 +20,29 @@ struct ConnectionState {
 /// 一个 qi 库句柄。
 enum ConnHandle {
     /// SQLite：一条连接一把锁，与池化前逐字节同义。
-    单连接(Mutex<ConnectionState>),
+    Single(Mutex<ConnectionState>),
     /// PostgreSQL / MySQL：一个池。
     #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-    池(NetPool),
+    Pool(NetPool),
 }
 
 impl ConnHandle {
-    fn open(连接串: &str) -> Result<ConnHandle, DbError> {
+    fn open(conn_str: &str) -> Result<ConnHandle, DbError> {
         #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-        if is_network_dsn(连接串) {
-            return NetPool::new(连接串).map(ConnHandle::池);
+        if is_network_dsn(conn_str) {
+            return NetPool::new(conn_str).map(ConnHandle::Pool);
         }
-        Ok(ConnHandle::单连接(Mutex::new(ConnectionState {
-            conn: DbBackend::open(连接串)?,
+        Ok(ConnHandle::Single(Mutex::new(ConnectionState {
+            conn: DbBackend::open(conn_str)?,
             active_transaction: None,
         })))
     }
 
     fn name(&self) -> String {
         match self {
-            ConnHandle::单连接(状态) => 状态.lock().unwrap().conn.name().to_string(),
+            ConnHandle::Single(state) => state.lock().unwrap().conn.name().to_string(),
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.name().to_string(),
+            ConnHandle::Pool(pool) => pool.name().to_string(),
         }
     }
 
@@ -52,65 +52,65 @@ impl ConnHandle {
     /// 池后端不必拒绝 —— 事务占的是它自己那条，这里另借一条即可。
     fn exec(&self, sql: &str) -> Result<usize, DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if matches!(状态.active_transaction, Some(事务号) if 事务号 > 0) {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if matches!(state.active_transaction, Some(tx_id) if tx_id > 0) {
                     return Err(DbError::new("连接正被事务句柄占用"));
                 }
-                状态.conn.exec(sql)
+                state.conn.exec(sql)
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.exec(sql),
+            ConnHandle::Pool(pool) => pool.exec(sql),
         }
     }
 
     fn query(&self, sql: &str) -> Result<String, DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if matches!(状态.active_transaction, Some(事务号) if 事务号 > 0) {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if matches!(state.active_transaction, Some(tx_id) if tx_id > 0) {
                     return Err(DbError::new("连接正被事务句柄占用"));
                 }
-                状态.conn.query(sql, &[])
+                state.conn.query(sql, &[])
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.query(sql),
+            ConnHandle::Pool(pool) => pool.query(sql),
         }
     }
 
-    fn exec_params(&self, sql: &str, 参数: &[ParamValue]) -> Result<(usize, i64), DbError> {
+    fn exec_params(&self, sql: &str, params: &[ParamValue]) -> Result<(usize, i64), DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if 状态.active_transaction.is_some() {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if state.active_transaction.is_some() {
                     return Err(DbError::new("数据库连接正被事务占用"));
                 }
-                状态.conn.exec_params(sql, 参数)
+                state.conn.exec_params(sql, params)
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.exec_params(sql, 参数),
+            ConnHandle::Pool(pool) => pool.exec_params(sql, params),
         }
     }
 
-    fn query_params(&self, sql: &str, 参数: &[ParamValue]) -> Result<String, DbError> {
+    fn query_params(&self, sql: &str, params: &[ParamValue]) -> Result<String, DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if 状态.active_transaction.is_some() {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if state.active_transaction.is_some() {
                     return Err(DbError::new("数据库连接正被事务占用"));
                 }
-                状态.conn.query(sql, 参数)
+                state.conn.query(sql, params)
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.query_params(sql, 参数),
+            ConnHandle::Pool(pool) => pool.query_params(sql, params),
         }
     }
 
     fn last_insert_id(&self) -> i64 {
         match self {
-            ConnHandle::单连接(状态) => 状态.lock().unwrap().conn.last_insert_id(),
+            ConnHandle::Single(state) => state.lock().unwrap().conn.last_insert_id(),
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.last_insert_id(),
+            ConnHandle::Pool(pool) => pool.last_insert_id(),
         }
     }
 
@@ -118,105 +118,105 @@ impl ConnHandle {
 
     fn begin_conn_tx(&self) -> Result<(), DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if 状态.active_transaction.is_some() {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if state.active_transaction.is_some() {
                     return Err(DbError::new("连接上已有活动事务"));
                 }
-                状态.conn.run_tx(TxAction::开始)?;
-                状态.active_transaction = Some(0);
+                state.conn.run_tx(TxAction::Begin)?;
+                state.active_transaction = Some(0);
                 Ok(())
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.begin_conn_tx(),
+            ConnHandle::Pool(pool) => pool.begin_conn_tx(),
         }
     }
 
-    fn end_conn_tx(&self, 动作: TxAction) -> Result<(), DbError> {
+    fn end_conn_tx(&self, action: TxAction) -> Result<(), DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if 状态.active_transaction != Some(0) {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if state.active_transaction != Some(0) {
                     return Err(DbError::new("连接上没有活动的连接级事务"));
                 }
-                状态.conn.run_tx(动作)?;
-                状态.active_transaction = None;
+                state.conn.run_tx(action)?;
+                state.active_transaction = None;
                 Ok(())
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.end_conn_tx(动作),
+            ConnHandle::Pool(pool) => pool.end_conn_tx(action),
         }
     }
 
     // ── 新 API 事务（独占一条连接）──────────────────────────────────────────
 
-    fn begin_tx(&self, 事务号: i64) -> Result<(), DbError> {
+    fn begin_tx(&self, tx_id: i64) -> Result<(), DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if 状态.active_transaction.is_some() {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if state.active_transaction.is_some() {
                     return Err(DbError::new("连接上已有活动事务"));
                 }
-                状态.conn.run_tx(TxAction::独占开始)?;
-                状态.active_transaction = Some(事务号);
+                state.conn.run_tx(TxAction::BeginExclusive)?;
+                state.active_transaction = Some(tx_id);
                 Ok(())
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.begin_tx(事务号),
+            ConnHandle::Pool(pool) => pool.begin_tx(tx_id),
         }
     }
 
     fn tx_exec_params(
         &self,
-        事务号: i64,
+        tx_id: i64,
         sql: &str,
-        参数: &[ParamValue],
+        params: &[ParamValue],
     ) -> Result<(usize, i64), DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if 状态.active_transaction != Some(事务号) {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if state.active_transaction != Some(tx_id) {
                     return Err(DbError::new("事务已结束"));
                 }
-                状态.conn.exec_params(sql, 参数)
+                state.conn.exec_params(sql, params)
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.tx_exec_params(事务号, sql, 参数),
+            ConnHandle::Pool(pool) => pool.tx_exec_params(tx_id, sql, params),
         }
     }
 
     fn tx_query_params(
         &self,
-        事务号: i64,
+        tx_id: i64,
         sql: &str,
-        参数: &[ParamValue],
+        params: &[ParamValue],
     ) -> Result<String, DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if 状态.active_transaction != Some(事务号) {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if state.active_transaction != Some(tx_id) {
                     return Err(DbError::new("事务已结束"));
                 }
-                状态.conn.query(sql, 参数)
+                state.conn.query(sql, params)
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.tx_query_params(事务号, sql, 参数),
+            ConnHandle::Pool(pool) => pool.tx_query_params(tx_id, sql, params),
         }
     }
 
-    fn end_tx(&self, 事务号: i64, 动作: TxAction) -> Result<(), DbError> {
+    fn end_tx(&self, tx_id: i64, action: TxAction) -> Result<(), DbError> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if 状态.active_transaction != Some(事务号) {
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if state.active_transaction != Some(tx_id) {
                     return Err(DbError::new("事务已结束"));
                 }
-                状态.conn.run_tx(动作)?;
-                状态.active_transaction = None;
+                state.conn.run_tx(action)?;
+                state.active_transaction = None;
                 Ok(())
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.end_tx(事务号, 动作),
+            ConnHandle::Pool(pool) => pool.end_tx(tx_id, action),
         }
     }
 
@@ -225,20 +225,20 @@ impl ConnHandle {
     /// 不还的话池子会慢慢漏干。
     fn close(&self) -> Vec<i64> {
         match self {
-            ConnHandle::单连接(状态) => {
-                let mut 状态 = 状态.lock().unwrap();
-                if 状态.active_transaction.is_some() {
-                    let _ = 状态.conn.run_tx(TxAction::回滚);
+            ConnHandle::Single(state) => {
+                let mut state = state.lock().unwrap();
+                if state.active_transaction.is_some() {
+                    let _ = state.conn.run_tx(TxAction::Rollback);
                 }
-                状态
+                state
                     .active_transaction
                     .take()
-                    .filter(|事务号| *事务号 > 0)
+                    .filter(|tx_id| *tx_id > 0)
                     .into_iter()
                     .collect()
             }
             #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-            ConnHandle::池(池) => 池.close(),
+            ConnHandle::Pool(pool) => pool.close(),
         }
     }
 }

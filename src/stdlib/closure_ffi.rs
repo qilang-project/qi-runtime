@@ -66,10 +66,10 @@ static IMMORTAL_CLOSURE_CACHE: std::sync::OnceLock<
 
 #[no_mangle]
 pub extern "C" fn qi_closure_intern(fn_ptr: *const c_void) -> *mut c_void {
-    let 缓存 = IMMORTAL_CLOSURE_CACHE
+    let cache = IMMORTAL_CLOSURE_CACHE
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let key = fn_ptr as usize;
-    let mut m = 缓存.lock().unwrap();
+    let mut m = cache.lock().unwrap();
     if let Some(&data) = m.get(&key) {
         return data as *mut c_void;
     }

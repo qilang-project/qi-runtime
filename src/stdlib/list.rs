@@ -348,7 +348,7 @@ pub extern "C" fn qi_list_string_push(list_id: i64, value: *const c_char) -> i64
 /// 把列表句柄直接丢给 对于，循环体一次都不进，还不报错。
 #[no_mangle]
 pub extern "C" fn qi_list_string_to_array(list_id: i64) -> *mut std::os::raw::c_void {
-    let 项: Vec<String> = {
+    let item: Vec<String> = {
         let lists = LISTS.lock().unwrap();
         match *lists {
             Some(ref map) => match map.get(&(list_id as u64)) {
@@ -358,16 +358,16 @@ pub extern "C" fn qi_list_string_to_array(list_id: i64) -> *mut std::os::raw::c_
             None => Vec::new(),
         }
     };
-    let 槽: Vec<i64> = 项
+    let slot: Vec<i64> = item
         .iter()
         .map(|s| crate::stdlib::qi_str::rc_cstr_from_str(s) as i64)
         .collect();
     // 布局与 JSON 的 字段字符串数组 一致：第 0 个 i64 是长度，后面依次是元素指针
-    let n = 槽.len();
+    let n = slot.len();
     let p = super::rc_obj::qi_obj_alloc(((n + 1) * 8) as i64);
     unsafe {
         *(p as *mut i64) = n as i64;
-        std::ptr::copy_nonoverlapping(槽.as_ptr(), (p as *mut i64).add(1), n);
+        std::ptr::copy_nonoverlapping(slot.as_ptr(), (p as *mut i64).add(1), n);
     }
     p as *mut std::os::raw::c_void
 }

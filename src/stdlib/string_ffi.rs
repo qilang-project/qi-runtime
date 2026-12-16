@@ -753,9 +753,9 @@ pub extern "C" fn qi_string_common_prefix(a_ptr: *const c_char, b_ptr: *const c_
             _ => return 0,
         };
         let (ab, bb) = (a.as_bytes(), b.as_bytes());
-        let 上限 = ab.len().min(bb.len());
+        let limit = ab.len().min(bb.len());
         let mut i = 0usize;
-        while i < 上限 && ab[i] == bb[i] {
+        while i < limit && ab[i] == bb[i] {
             i += 1;
         }
         // 退回到字符边界：i 落在续接字节（10xxxxxx）上说明切在字符中间
@@ -772,7 +772,7 @@ pub extern "C" fn qi_string_common_prefix(a_ptr: *const c_char, b_ptr: *const c_
 pub extern "C" fn qi_string_common_suffix(
     a_ptr: *const c_char,
     b_ptr: *const c_char,
-    前缀字节: i64,
+    prefix_bytes: i64,
 ) -> i64 {
     if a_ptr.is_null() || b_ptr.is_null() {
         return 0;
@@ -786,10 +786,10 @@ pub extern "C" fn qi_string_common_suffix(
             _ => return 0,
         };
         let (ab, bb) = (a.as_bytes(), b.as_bytes());
-        let p = (前缀字节.max(0) as usize).min(ab.len()).min(bb.len());
-        let 上限 = (ab.len() - p).min(bb.len() - p);
+        let p = (prefix_bytes.max(0) as usize).min(ab.len()).min(bb.len());
+        let limit = (ab.len() - p).min(bb.len() - p);
         let mut i = 0usize;
-        while i < 上限 && ab[ab.len() - 1 - i] == bb[bb.len() - 1 - i] {
+        while i < limit && ab[ab.len() - 1 - i] == bb[bb.len() - 1 - i] {
             i += 1;
         }
         // 退到字符边界：后缀起点不能落在续接字节上

@@ -199,7 +199,7 @@ pub extern "C" fn qi_http_stream_open(
                 for (k, v) in map {
                     let value_text = match v {
                         serde_json::Value::String(s) => s,
-                        其他 => 其他.to_string(),
+                        other => other.to_string(),
                     };
                     req = req.header(k, value_text);
                 }

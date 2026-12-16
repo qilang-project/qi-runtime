@@ -151,12 +151,12 @@ impl MemoryManager {
     /// 跳过，不再碰指针 —— DashMap 的 remove 所有权令牌语义保证每个指针
     /// 只会被真正释放一次。
     pub fn trigger_gc(&self) -> MemoryResult<usize> {
-        let 开始 = std::time::Instant::now();
+        let start = std::time::Instant::now();
         self.gc.begin_mark()?;
 
         // 挑出不可达对象（is_unreachable 在此刻再查一次 roots，
         // 标记之后才诞生的对象出生即 root，不会被误收）
-        let 待收: Vec<*const u8> = self
+        let to_recv: Vec<*const u8> = self
             .allocations
             .iter()
             .map(|e| *e.key())
@@ -165,7 +165,7 @@ impl MemoryManager {
 
         let mut freed_bytes = 0usize;
         let mut freed_objects = 0u64;
-        for ptr in 待收 {
+        for ptr in to_recv {
             if let Some((_, info)) = self.allocations.remove(&ptr) {
                 unsafe { self.deallocate_raw_with_layout(ptr as *mut u8, info.size, info.align)? };
                 self.gc.forget_object(ptr)?;
@@ -178,7 +178,7 @@ impl MemoryManager {
         self.gc.record_cycle(
             freed_objects,
             freed_bytes as u64,
-            开始.elapsed().as_secs_f64() * 1000.0,
+            start.elapsed().as_secs_f64() * 1000.0,
         );
         self.gc_cycles.fetch_add(1, Ordering::Relaxed);
         Ok(freed_bytes)

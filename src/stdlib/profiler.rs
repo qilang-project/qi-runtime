@@ -115,9 +115,9 @@ fn maybe_register_report() {
         std::thread::Builder::new()
             .name("qi-prof-watchdog".into())
             .spawn(|| loop {
-                let 关停 = SHUTDOWN.load(Ordering::SeqCst)
+                let shutdown = SHUTDOWN.load(Ordering::SeqCst)
                     || crate::stdlib::signal_ffi::qi_signal_should_shutdown() != 0;
-                if 关停 {
+                if shutdown {
                     qi_prof_report();
                     std::process::exit(130);
                 }
@@ -164,7 +164,7 @@ pub extern "C" fn qi_prof_exit(name: *const c_char, enter_ts: i64) {
         return;
     }
     let key = name as usize;
-    let 归零 = DEPTH.with(|d| {
+    let zeroed = DEPTH.with(|d| {
         let mut m = d.borrow_mut();
         let e = m.entry(key).or_insert(0);
         if *e > 0 {
@@ -172,7 +172,7 @@ pub extern "C" fn qi_prof_exit(name: *const c_char, enter_ts: i64) {
         }
         *e == 0
     });
-    if 归零 {
+    if zeroed {
         let delta = (now - enter_ts).max(0) as u128;
         if let Ok(mut t) = table().lock() {
             if let Some(e) = t.get_mut(&key) {
@@ -198,16 +198,16 @@ pub extern "C" fn qi_prof_report() {
     {
         return;
     }
-    let 表 = match table().lock() {
+    let table = match table().lock() {
         Ok(t) => t,
         Err(_) => return,
     };
-    if 表.is_empty() {
+    if table.is_empty() {
         return;
     }
-    let mut rows: Vec<&Stat> = 表.values().collect();
+    let mut rows: Vec<&Stat> = table.values().collect();
     rows.sort_by(|a, b| b.total_ns.cmp(&a.total_ns));
-    let 基准 = rows.first().map(|s| s.total_ns).unwrap_or(0).max(1);
+    let baseline = rows.first().map(|s| s.total_ns).unwrap_or(0).max(1);
 
     eprintln!("=== Qi Profiler (wall-inclusive) ===");
     eprintln!(
@@ -215,21 +215,21 @@ pub extern "C" fn qi_prof_report() {
         "函数", "调用次数", "总耗时(ms)", "每次(µs)", "占比%"
     );
     for s in rows {
-        let 名 = unsafe { CStr::from_ptr(s.name_ptr as *const c_char) }
+        let nm = unsafe { CStr::from_ptr(s.name_ptr as *const c_char) }
             .to_string_lossy()
             .into_owned();
-        let 总ms = s.total_ns as f64 / 1_000_000.0;
-        let 均us = if s.calls > 0 {
+        let total_ms = s.total_ns as f64 / 1_000_000.0;
+        let avg_us = if s.calls > 0 {
             s.total_ns as f64 / 1_000.0 / s.calls as f64
         } else {
             0.0
         };
-        let 占比 = s.total_ns as f64 / 基准 as f64 * 100.0;
+        let ratio_pct = s.total_ns as f64 / baseline as f64 * 100.0;
         // 中文名按显示宽度粗对齐（每中文字≈2 列，Rust 的 {:<28} 按字符数不准，
         // 但足够可读）。
         eprintln!(
             "{:<28} {:>12} {:>12.3} {:>12.3} {:>7.1}%",
-            名, s.calls, 总ms, 均us, 占比
+            nm, s.calls, total_ms, avg_us, ratio_pct
         );
     }
     eprintln!("=== (占比以最大值为 100% 基准；wall-inclusive 含子调用与插桩开销) ===");

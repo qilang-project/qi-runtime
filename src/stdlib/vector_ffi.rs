@@ -55,13 +55,13 @@ unsafe fn read_float_array<'a>(p: *const u8) -> Option<&'a [f64]> {
 }
 
 /// 按 Qi 数组布局分配返回数组（qi_obj_alloc：RC header + 长度头 + 元素）。
-fn alloc_return_array(元素: &[f64]) -> *mut u8 {
-    let n = 元素.len();
+fn alloc_return_array(elem: &[f64]) -> *mut u8 {
+    let n = elem.len();
     // (n+1) 槽：0 号长度头，其余元素，每槽 8 字节（与 codegen 数组字面量同构）
     let p = qi_obj_alloc(((n + 1) * 8) as i64);
     unsafe {
         *(p as *mut i64) = n as i64;
-        std::ptr::copy_nonoverlapping(元素.as_ptr(), (p as *mut f64).add(1), n);
+        std::ptr::copy_nonoverlapping(elem.as_ptr(), (p as *mut f64).add(1), n);
     }
     p
 }
@@ -71,14 +71,14 @@ fn alloc_return_array(元素: &[f64]) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn qi_vector_dot(a: *const u8, b: *const u8) -> f64 {
     unsafe {
-        let (甲, 乙) = match (read_float_array(a), read_float_array(b)) {
+        let (lhs, rhs) = match (read_float_array(a), read_float_array(b)) {
             (Some(x), Some(y)) => (x, y),
             _ => {
                 warn_once("点积: 无效数组指针，返回 0.0");
                 return 0.0;
             }
         };
-        match Vector::from_slice(甲).dot(&Vector::from_slice(乙)) {
+        match Vector::from_slice(lhs).dot(&Vector::from_slice(rhs)) {
             Ok(v) => v,
             Err(_) => {
                 warn_once("点积: 向量维度不匹配，返回 0.0");
@@ -93,15 +93,15 @@ pub extern "C" fn qi_vector_dot(a: *const u8, b: *const u8) -> f64 {
 #[no_mangle]
 pub extern "C" fn qi_vector_add(a: *const u8, b: *const u8) -> *mut u8 {
     unsafe {
-        let (甲, 乙) = match (read_float_array(a), read_float_array(b)) {
+        let (lhs, rhs) = match (read_float_array(a), read_float_array(b)) {
             (Some(x), Some(y)) => (x, y),
             _ => {
                 warn_once("加: 无效数组指针，返回空数组");
                 return alloc_return_array(&[]);
             }
         };
-        match Vector::from_slice(甲).add(&Vector::from_slice(乙)) {
-            Ok(v) => alloc_return_array(&v.元素),
+        match Vector::from_slice(lhs).add(&Vector::from_slice(rhs)) {
+            Ok(v) => alloc_return_array(&v.elem),
             Err(_) => {
                 warn_once("加: 向量维度不匹配，返回空数组");
                 alloc_return_array(&[])
@@ -129,18 +129,18 @@ pub extern "C" fn qi_vector_magnitude(a: *const u8) -> f64 {
 #[no_mangle]
 pub extern "C" fn qi_vector_normalize(a: *const u8) -> *mut u8 {
     unsafe {
-        let 甲 = match read_float_array(a) {
+        let lhs = match read_float_array(a) {
             Some(x) => x,
             None => {
                 warn_once("归一化: 无效数组指针，返回空数组");
                 return alloc_return_array(&[]);
             }
         };
-        match Vector::from_slice(甲).normalize() {
-            Ok(v) => alloc_return_array(&v.元素),
+        match Vector::from_slice(lhs).normalize() {
+            Ok(v) => alloc_return_array(&v.elem),
             Err(_) => {
                 warn_once("归一化: 零向量，返回同长度零向量");
-                alloc_return_array(&vec![0.0; 甲.len()])
+                alloc_return_array(&vec![0.0; lhs.len()])
             }
         }
     }
@@ -148,10 +148,10 @@ pub extern "C" fn qi_vector_normalize(a: *const u8) -> *mut u8 {
 
 /// 向量数乘：`向量.数乘(数组, 浮点数) : 数组`（返回新数组，rc=1 交出）。
 #[no_mangle]
-pub extern "C" fn qi_vector_scale(a: *const u8, 标量: f64) -> *mut u8 {
+pub extern "C" fn qi_vector_scale(a: *const u8, scalar: f64) -> *mut u8 {
     unsafe {
         match read_float_array(a) {
-            Some(x) => alloc_return_array(&Vector::from_slice(x).scale(标量).元素),
+            Some(x) => alloc_return_array(&Vector::from_slice(x).scale(scalar).elem),
             None => {
                 warn_once("数乘: 无效数组指针，返回空数组");
                 alloc_return_array(&[])
@@ -165,14 +165,14 @@ pub extern "C" fn qi_vector_scale(a: *const u8, 标量: f64) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn qi_vector_cosine_similarity(a: *const u8, b: *const u8) -> f64 {
     unsafe {
-        let (甲, 乙) = match (read_float_array(a), read_float_array(b)) {
+        let (lhs, rhs) = match (read_float_array(a), read_float_array(b)) {
             (Some(x), Some(y)) => (x, y),
             _ => {
                 warn_once("余弦相似度: 无效数组指针，返回 0.0");
                 return 0.0;
             }
         };
-        let (v1, v2) = (Vector::from_slice(甲), Vector::from_slice(乙));
+        let (v1, v2) = (Vector::from_slice(lhs), Vector::from_slice(rhs));
         let dot = match v1.dot(&v2) {
             Ok(v) => v,
             Err(_) => {
@@ -180,12 +180,12 @@ pub extern "C" fn qi_vector_cosine_similarity(a: *const u8, b: *const u8) -> f64
                 return 0.0;
             }
         };
-        let 模积 = v1.norm() * v2.norm();
-        if 模积 == 0.0 {
+        let norm_prod = v1.norm() * v2.norm();
+        if norm_prod == 0.0 {
             warn_once("余弦相似度: 含零向量，返回 0.0");
             return 0.0;
         }
-        dot / 模积
+        dot / norm_prod
     }
 }
 

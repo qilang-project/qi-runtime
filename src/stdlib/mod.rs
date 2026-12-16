@@ -341,7 +341,7 @@ pub struct StandardLibrary {
     /// 向量模块
     pub VectorModule: VectorModule,
     /// 大模型模块
-    pub 大模型: LlmModule,
+    pub llm_val: LlmModule,
     /// MCP服务器模块
     pub McpServer: McpServerModule,
     /// Function registry
@@ -359,7 +359,7 @@ impl StandardLibrary {
             debug_module: DebugModule::new(),
             CryptoModule: CryptoModule::new(),
             VectorModule: VectorModule::new(),
-            大模型: LlmModule::new(),
+            llm_val: LlmModule::new(),
             McpServer: McpServerModule::new(),
             registry: StdlibRegistry::new(),
         })

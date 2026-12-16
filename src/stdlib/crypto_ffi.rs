@@ -29,12 +29,12 @@ pub extern "C" fn qi_crypto_md5(input: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(输入字符串)];
+        let input_str = CStr::from_ptr(input).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(input_str)];
 
-        let 模块 = get_crypto_module();
-        match 模块.execute_op(CryptoOp::MD5哈希, &参数) {
-            Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
+        let module = get_crypto_module();
+        match module.execute_op(CryptoOp::Md5Hash, &params) {
+            Ok(StdlibValue::String(result)) => crate::stdlib::qi_str::rc_cstr_from_string(result),
             _ => std::ptr::null_mut(),
         }
     }
@@ -48,12 +48,12 @@ pub extern "C" fn qi_crypto_sha256(input: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(输入字符串)];
+        let input_str = CStr::from_ptr(input).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(input_str)];
 
-        let 模块 = get_crypto_module();
-        match 模块.execute_op(CryptoOp::SHA256哈希, &参数) {
-            Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
+        let module = get_crypto_module();
+        match module.execute_op(CryptoOp::Sha256Hash, &params) {
+            Ok(StdlibValue::String(result)) => crate::stdlib::qi_str::rc_cstr_from_string(result),
             _ => std::ptr::null_mut(),
         }
     }
@@ -67,12 +67,12 @@ pub extern "C" fn qi_crypto_sha512(input: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(输入字符串)];
+        let input_str = CStr::from_ptr(input).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(input_str)];
 
-        let 模块 = get_crypto_module();
-        match 模块.execute_op(CryptoOp::SHA512哈希, &参数) {
-            Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
+        let module = get_crypto_module();
+        match module.execute_op(CryptoOp::Sha512Hash, &params) {
+            Ok(StdlibValue::String(result)) => crate::stdlib::qi_str::rc_cstr_from_string(result),
             _ => std::ptr::null_mut(),
         }
     }
@@ -86,12 +86,12 @@ pub extern "C" fn qi_crypto_base64_encode(input: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(输入字符串)];
+        let input_str = CStr::from_ptr(input).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(input_str)];
 
-        let 模块 = get_crypto_module();
-        match 模块.execute_op(CryptoOp::Base64编码, &参数) {
-            Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
+        let module = get_crypto_module();
+        match module.execute_op(CryptoOp::Base64Encode, &params) {
+            Ok(StdlibValue::String(result)) => crate::stdlib::qi_str::rc_cstr_from_string(result),
             _ => std::ptr::null_mut(),
         }
     }
@@ -105,12 +105,12 @@ pub extern "C" fn qi_crypto_base64_decode(input: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 输入字符串 = CStr::from_ptr(input).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(输入字符串)];
+        let input_str = CStr::from_ptr(input).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(input_str)];
 
-        let 模块 = get_crypto_module();
-        match 模块.execute_op(CryptoOp::Base64解码, &参数) {
-            Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
+        let module = get_crypto_module();
+        match module.execute_op(CryptoOp::Base64Decode, &params) {
+            Ok(StdlibValue::String(result)) => crate::stdlib::qi_str::rc_cstr_from_string(result),
             _ => std::ptr::null_mut(),
         }
     }
@@ -124,13 +124,13 @@ pub extern "C" fn qi_crypto_hmac_sha256(message: *const c_char, key: *const c_ch
     }
 
     unsafe {
-        let 消息 = CStr::from_ptr(message).to_string_lossy().to_string();
-        let 密钥 = CStr::from_ptr(key).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(消息), StdlibValue::String(密钥)];
+        let msg = CStr::from_ptr(message).to_string_lossy().to_string();
+        let secret_key = CStr::from_ptr(key).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(msg), StdlibValue::String(secret_key)];
 
-        let 模块 = get_crypto_module();
-        match 模块.execute_op(CryptoOp::HMAC_SHA256, &参数) {
-            Ok(StdlibValue::String(结果)) => crate::stdlib::qi_str::rc_cstr_from_string(结果),
+        let module = get_crypto_module();
+        match module.execute_op(CryptoOp::HMAC_SHA256, &params) {
+            Ok(StdlibValue::String(result)) => crate::stdlib::qi_str::rc_cstr_from_string(result),
             _ => std::ptr::null_mut(),
         }
     }

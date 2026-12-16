@@ -100,18 +100,18 @@ pub extern "C" fn qi_network_tcp_connect(host: *const c_char, port: u16, timeout
     }
 
     unsafe {
-        let 主机 = CStr::from_ptr(host).to_string_lossy().to_string();
-        let mut 配置 = TcpConnectionConfig::new(主机.clone(), port);
+        let host = CStr::from_ptr(host).to_string_lossy().to_string();
+        let mut config = TcpConnectionConfig::new(host.clone(), port);
 
         if timeout_ms > 0 {
-            配置 = 配置.with_timeout(Duration::from_millis(timeout_ms as u64));
+            config = config.with_timeout(Duration::from_millis(timeout_ms as u64));
         }
 
-        match TcpConnection::connect(配置) {
-            Ok(连接) => {
-                let 句柄 = next_handle();
-                get_conn_pool().insert(句柄, std::sync::Arc::new(Mutex::new(连接)));
-                句柄
+        match TcpConnection::connect(config) {
+            Ok(conn) => {
+                let handle = next_handle();
+                get_conn_pool().insert(handle, std::sync::Arc::new(Mutex::new(conn)));
+                handle
             }
             Err(_) => -1,
         }
@@ -127,11 +127,11 @@ pub extern "C" fn qi_network_tcp_read(handle: i64, buffer: *mut u8, buffer_size:
     }
 
     // 先克隆 Arc 放掉 shard guard，再做阻塞 read —— 不挡池上的 insert/remove
-    if let Some(连接arc) = get_conn(handle) {
-        let mut 连接 = 连接arc.lock().unwrap();
-        let 缓冲区 = unsafe { std::slice::from_raw_parts_mut(buffer, buffer_size as usize) };
-        match 连接.read(缓冲区) {
-            Ok(字节数) => 字节数 as i64,
+    if let Some(conn_arc) = get_conn(handle) {
+        let mut conn = conn_arc.lock().unwrap();
+        let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, buffer_size as usize) };
+        match conn.read(buffer) {
+            Ok(byte_count) => byte_count as i64,
             Err(_) => -1,
         }
     } else {
@@ -147,11 +147,11 @@ pub extern "C" fn qi_network_tcp_write(handle: i64, data: *const u8, data_size: 
         return -1;
     }
 
-    if let Some(连接arc) = get_conn(handle) {
-        let mut 连接 = 连接arc.lock().unwrap();
-        let 数据 = unsafe { std::slice::from_raw_parts(data, data_size as usize) };
-        match 连接.write(数据) {
-            Ok(字节数) => 字节数 as i64,
+    if let Some(conn_arc) = get_conn(handle) {
+        let mut conn = conn_arc.lock().unwrap();
+        let data = unsafe { std::slice::from_raw_parts(data, data_size as usize) };
+        match conn.write(data) {
+            Ok(byte_count) => byte_count as i64,
             Err(_) => -1,
         }
     } else {
@@ -167,17 +167,17 @@ pub extern "C" fn qi_network_tcp_read_string(handle: i64, buffer_size: i64) -> *
         return crate::stdlib::qi_str::rc_cstr_from_str("");
     }
 
-    let mut 缓冲区 = vec![0u8; buffer_size as usize];
+    let mut buffer = vec![0u8; buffer_size as usize];
 
-    if let Some(连接arc) = get_conn(handle) {
-        let mut 连接 = 连接arc.lock().unwrap();
-        if let Ok(size) = 连接.read(&mut 缓冲区) {
+    if let Some(conn_arc) = get_conn(handle) {
+        let mut conn = conn_arc.lock().unwrap();
+        if let Ok(size) = conn.read(&mut buffer) {
             if size > 0 {
-                if let Ok(字符串) = String::from_utf8(缓冲区[..size].to_vec()) {
-                    return crate::stdlib::qi_str::rc_cstr_from_string(字符串);
+                if let Ok(string_val) = String::from_utf8(buffer[..size].to_vec()) {
+                    return crate::stdlib::qi_str::rc_cstr_from_string(string_val);
                 }
-                let 字符串 = String::from_utf8_lossy(&缓冲区[..size]).to_string();
-                return crate::stdlib::qi_str::rc_cstr_from_string(字符串);
+                let string_val = String::from_utf8_lossy(&buffer[..size]).to_string();
+                return crate::stdlib::qi_str::rc_cstr_from_string(string_val);
             }
         }
     }
@@ -194,15 +194,15 @@ pub extern "C" fn qi_network_tcp_write_string(handle: i64, data: *const c_char) 
     }
 
     unsafe {
-        let 数据字符串 = CStr::from_ptr(data).to_string_lossy();
-        let 数据字节 = 数据字符串.as_bytes();
+        let data_str = CStr::from_ptr(data).to_string_lossy();
+        let data_bytes = data_str.as_bytes();
 
-        if let Some(连接arc) = get_conn(handle) {
-            let mut 连接 = 连接arc.lock().unwrap();
-            match 连接.write(数据字节) {
-                Ok(字节数) => {
-                    let _ = 连接.flush();
-                    字节数 as i64
+        if let Some(conn_arc) = get_conn(handle) {
+            let mut conn = conn_arc.lock().unwrap();
+            match conn.write(data_bytes) {
+                Ok(byte_count) => {
+                    let _ = conn.flush();
+                    byte_count as i64
                 }
                 Err(_) => -1,
             }
@@ -227,9 +227,9 @@ pub extern "C" fn qi_network_tcp_close(handle: i64) -> i64 {
 /// 返回 1 成功，0 失败
 #[no_mangle]
 pub extern "C" fn qi_network_tcp_flush(handle: i64) -> i64 {
-    if let Some(连接arc) = get_conn(handle) {
-        let mut 连接 = 连接arc.lock().unwrap();
-        match 连接.flush() {
+    if let Some(conn_arc) = get_conn(handle) {
+        let mut conn = conn_arc.lock().unwrap();
+        match conn.flush() {
             Ok(_) => 1,
             Err(_) => 0,
         }
@@ -241,9 +241,9 @@ pub extern "C" fn qi_network_tcp_flush(handle: i64) -> i64 {
 /// 获取 TCP 连接已读取的字节数
 #[no_mangle]
 pub extern "C" fn qi_network_tcp_bytes_read(handle: i64) -> i64 {
-    if let Some(连接arc) = get_conn(handle) {
-        let 连接 = 连接arc.lock().unwrap();
-        连接.bytes_read() as i64
+    if let Some(conn_arc) = get_conn(handle) {
+        let conn = conn_arc.lock().unwrap();
+        conn.bytes_read() as i64
     } else {
         -1
     }
@@ -252,9 +252,9 @@ pub extern "C" fn qi_network_tcp_bytes_read(handle: i64) -> i64 {
 /// 获取 TCP 连接已写入的字节数
 #[no_mangle]
 pub extern "C" fn qi_network_tcp_bytes_written(handle: i64) -> i64 {
-    if let Some(连接arc) = get_conn(handle) {
-        let 连接 = 连接arc.lock().unwrap();
-        连接.bytes_written() as i64
+    if let Some(conn_arc) = get_conn(handle) {
+        let conn = conn_arc.lock().unwrap();
+        conn.bytes_written() as i64
     } else {
         -1
     }
@@ -269,17 +269,17 @@ pub extern "C" fn qi_network_resolve_host(host: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 主机名 = CStr::from_ptr(host).to_string_lossy().to_string();
+        let hostname = CStr::from_ptr(host).to_string_lossy().to_string();
 
         // 尝试解析为 socket 地址
         use std::net::ToSocketAddrs;
-        let 地址字符串 = format!("{}:0", 主机名);
+        let addr_str = format!("{}:0", hostname);
 
-        match 地址字符串.to_socket_addrs() {
-            Ok(mut 地址列表) => {
-                if let Some(地址) = 地址列表.next() {
-                    let ip字符串 = 地址.ip().to_string();
-                    crate::stdlib::qi_str::rc_cstr_from_string(ip字符串)
+        match addr_str.to_socket_addrs() {
+            Ok(mut addr_list) => {
+                if let Some(addr) = addr_list.next() {
+                    let ip_str = addr.ip().to_string();
+                    crate::stdlib::qi_str::rc_cstr_from_string(ip_str)
                 } else {
                     std::ptr::null_mut()
                 }
@@ -353,19 +353,19 @@ pub extern "C" fn qi_network_tcp_listen(host: *const c_char, port: u16, _backlog
     }
 
     unsafe {
-        let 主机 = CStr::from_ptr(host).to_string_lossy().to_string();
-        let 地址 = format!("{}:{}", 主机, port);
+        let host = CStr::from_ptr(host).to_string_lossy().to_string();
+        let addr = format!("{}:{}", host, port);
 
-        match TcpListener::bind(&地址) {
+        match TcpListener::bind(&addr) {
             Ok(listener) => {
                 // 登记 listener 的 raw socket —— SIGINT 时 handler 会 shutdown 它，
                 // 让任何阻塞在 accept() 上的线程立即返回 -1。
                 let raw_fd = raw_socket_fd(&listener);
                 crate::stdlib::signal_ffi::qi_signal_register_listener_fd(raw_fd);
 
-                let 句柄 = next_handle();
-                get_server_pool().insert(句柄, Arc::new(listener));
-                句柄
+                let handle = next_handle();
+                get_server_pool().insert(handle, Arc::new(listener));
+                handle
             }
             Err(_) => -1,
         }
@@ -385,10 +385,10 @@ pub extern "C" fn qi_network_tcp_accept(server_handle: i64) -> i64 {
 
     match listener.accept() {
         Ok((stream, _addr)) => match TcpConnection::from_stream(stream) {
-            Ok(连接) => {
-                let 句柄 = next_handle();
-                get_conn_pool().insert(句柄, std::sync::Arc::new(Mutex::new(连接)));
-                句柄
+            Ok(conn) => {
+                let handle = next_handle();
+                get_conn_pool().insert(handle, std::sync::Arc::new(Mutex::new(conn)));
+                handle
             }
             Err(_) => -1,
         },
@@ -423,8 +423,8 @@ pub extern "C" fn qi_network_tcp_read_bytes(handle: i64, buffer_size: i64) -> i6
     // 关键路径：keep-alive 连接的 goroutine 大部分时间阻塞在这个 read 里等
     // 下一条请求 —— 必须先克隆 Arc 放掉 shard guard 再 read，绝不能持 guard 阻塞。
     let n = match get_conn(handle) {
-        Some(连接arc) => {
-            let mut conn = 连接arc.lock().unwrap();
+        Some(conn_arc) => {
+            let mut conn = conn_arc.lock().unwrap();
             match conn.read(&mut buf) {
                 Ok(n) => n,
                 Err(_) => return -1,
@@ -445,28 +445,28 @@ pub extern "C" fn qi_network_tcp_read_bytes(handle: i64, buffer_size: i64) -> i6
 #[no_mangle]
 pub extern "C" fn qi_network_tcp_write_bytes(handle: i64, bytes_handle: i64) -> i64 {
     // 两种来源统一成 &[u8]：持久句柄零拷贝（Arc），普通句柄保持原 clone 语义
-    let 持久;
-    let 普通;
+    let persistent;
+    let normal;
     let data: &[u8] = if bytes_handle < 0 {
         match crate::stdlib::bytes_ffi::persistent_arc(bytes_handle) {
             Some(a) => {
-                持久 = a;
-                &持久
+                persistent = a;
+                &persistent
             }
             None => return -1,
         }
     } else {
         match crate::stdlib::bytes_ffi::clone_bytes(bytes_handle) {
             Some(v) => {
-                普通 = v;
-                &普通
+                normal = v;
+                &normal
             }
             None => return -1,
         }
     };
 
-    if let Some(连接arc) = get_conn(handle) {
-        let mut c = 连接arc.lock().unwrap();
+    if let Some(conn_arc) = get_conn(handle) {
+        let mut c = conn_arc.lock().unwrap();
         let mut written = 0usize;
         while written < data.len() {
             match c.write(&data[written..]) {
@@ -535,17 +535,17 @@ pub extern "C" fn qi_network_udp_bind(host: *const c_char, port: u16) -> i64 {
     }
 
     unsafe {
-        let 主机 = CStr::from_ptr(host).to_string_lossy().to_string();
-        let 地址 = format!("{}:{}", 主机, port);
+        let host = CStr::from_ptr(host).to_string_lossy().to_string();
+        let addr = format!("{}:{}", host, port);
 
-        match UdpSocket::bind(&地址) {
+        match UdpSocket::bind(&addr) {
             Ok(socket) => {
-                let 句柄 = next_handle();
+                let handle = next_handle();
                 get_udp_pool()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(句柄, Arc::new(socket));
-                句柄
+                    .insert(handle, Arc::new(socket));
+                handle
             }
             Err(_) => -1,
         }
@@ -566,16 +566,16 @@ pub extern "C" fn qi_network_udp_send_string(
     }
 
     unsafe {
-        let 消息 = CStr::from_ptr(message).to_string_lossy();
-        let 目标主机 = CStr::from_ptr(host).to_string_lossy().to_string();
-        let 目标地址 = format!("{}:{}", 目标主机, port);
+        let msg = CStr::from_ptr(message).to_string_lossy();
+        let target_host = CStr::from_ptr(host).to_string_lossy().to_string();
+        let target_addr = format!("{}:{}", target_host, port);
 
         // 克隆 Arc 即放池锁，send_to 在锁外做
         let Some(socket) = get_udp(handle) else {
             return -1;
         };
-        match socket.send_to(消息.as_bytes(), &目标地址) {
-            Ok(字节数) => 字节数 as i64,
+        match socket.send_to(msg.as_bytes(), &target_addr) {
+            Ok(byte_count) => byte_count as i64,
             Err(_) => -1,
         }
     }
@@ -596,16 +596,16 @@ pub extern "C" fn qi_network_udp_send_to(
     }
 
     unsafe {
-        let 目标主机 = CStr::from_ptr(host).to_string_lossy().to_string();
-        let 目标地址 = format!("{}:{}", 目标主机, port);
+        let target_host = CStr::from_ptr(host).to_string_lossy().to_string();
+        let target_addr = format!("{}:{}", target_host, port);
 
         // 克隆 Arc 即放池锁，send_to 在锁外做
         let Some(socket) = get_udp(handle) else {
             return -1;
         };
-        let 数据 = std::slice::from_raw_parts(data, data_size as usize);
-        match socket.send_to(数据, &目标地址) {
-            Ok(字节数) => 字节数 as i64,
+        let data = std::slice::from_raw_parts(data, data_size as usize);
+        match socket.send_to(data, &target_addr) {
+            Ok(byte_count) => byte_count as i64,
             Err(_) => -1,
         }
     }
@@ -631,23 +631,23 @@ pub extern "C" fn qi_network_udp_recv_from(
     let Some(socket) = get_udp(handle) else {
         return -1;
     };
-    let 缓冲区 = unsafe { std::slice::from_raw_parts_mut(buffer, buffer_size as usize) };
+    let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, buffer_size as usize) };
 
-    match socket.recv_from(缓冲区) {
-        Ok((字节数, 地址)) => {
+    match socket.recv_from(buffer) {
+        Ok((byte_count, addr)) => {
             // 如果提供了发送方信息指针，填充它们
             if !sender_host.is_null() {
-                let ip字符串 = 地址.ip().to_string();
+                let ip_str = addr.ip().to_string();
                 unsafe {
-                    *sender_host = crate::stdlib::qi_str::rc_cstr_from_string(ip字符串);
+                    *sender_host = crate::stdlib::qi_str::rc_cstr_from_string(ip_str);
                 }
             }
             if !sender_port.is_null() {
                 unsafe {
-                    *sender_port = 地址.port();
+                    *sender_port = addr.port();
                 }
             }
-            字节数 as i64
+            byte_count as i64
         }
         Err(_) => -1,
     }
@@ -661,14 +661,14 @@ pub extern "C" fn qi_network_udp_recv_string(handle: i64, buffer_size: i64) -> *
         return crate::stdlib::qi_str::rc_cstr_from_str("");
     }
 
-    let mut 缓冲区 = vec![0u8; buffer_size as usize];
+    let mut buffer = vec![0u8; buffer_size as usize];
     // 阻塞 recv 在池锁外做（克隆 Arc 即放锁）
     if let Some(socket) = get_udp(handle) {
-        match socket.recv_from(&mut 缓冲区) {
+        match socket.recv_from(&mut buffer) {
             Ok((size, _sender_addr)) => {
                 if size > 0 {
-                    if let Ok(字符串) = String::from_utf8(缓冲区[..size].to_vec()) {
-                        return crate::stdlib::qi_str::rc_cstr_from_string(字符串);
+                    if let Ok(string_val) = String::from_utf8(buffer[..size].to_vec()) {
+                        return crate::stdlib::qi_str::rc_cstr_from_string(string_val);
                     }
                 }
             }
@@ -685,12 +685,12 @@ pub extern "C" fn qi_network_udp_recv_string(handle: i64, buffer_size: i64) -> *
 pub extern "C" fn qi_network_udp_close(handle: i64) -> i64 {
     // 从池里摘掉即认为关闭；若别的线程正阻塞在 recv（持有 Arc 克隆），
     // 套接字随其调用返回后自然释放——语义与 TCP 池修复一致。
-    let 有 = get_udp_pool()
+    let has_val = get_udp_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&handle)
         .is_some();
-    if 有 {
+    if has_val {
         1
     } else {
         0
@@ -704,14 +704,14 @@ pub extern "C" fn qi_network_udp_set_timeout(handle: i64, timeout_ms: i64) -> i6
     let Some(socket) = get_udp(handle) else {
         return 0;
     };
-    let 超时 = if timeout_ms > 0 {
+    let timeout = if timeout_ms > 0 {
         Some(Duration::from_millis(timeout_ms as u64))
     } else {
         None
     };
 
-    match socket.set_read_timeout(超时) {
-        Ok(_) => match socket.set_write_timeout(超时) {
+    match socket.set_read_timeout(timeout) {
+        Ok(_) => match socket.set_write_timeout(timeout) {
             Ok(_) => 1,
             Err(_) => 0,
         },
@@ -792,17 +792,17 @@ mod tests {
     /// 卡死在 B 的 send/recv 上直到 A 收到包；Arc 化修复后应毫秒级完成。
     #[test]
     fn test_udp_blocked_recv_does_not_freeze_pool() {
-        let 主机 = CString::new("127.0.0.1").unwrap();
-        let (a, 端口a) = bind_udp_ephemeral(&主机);
-        let (b, 端口b) = bind_udp_ephemeral(&主机);
+        let host = CString::new("127.0.0.1").unwrap();
+        let (a, port_a) = bind_udp_ephemeral(&host);
+        let (b, port_b) = bind_udp_ephemeral(&host);
 
         // 线程 1：A 无超时阻塞等包（旧实现会在此攥住全局池锁）
-        let 收线程 = std::thread::spawn(move || {
-            let mut 缓冲 = [0u8; 64];
+        let recv_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
             qi_network_udp_recv_from(
                 a,
-                缓冲.as_mut_ptr(),
-                缓冲.len() as i64,
+                buf.as_mut_ptr(),
+                buf.len() as i64,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             )
@@ -811,33 +811,33 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(150));
 
         // 主线程：B 自发自收一个包——必须在 A 仍阻塞期间完成
-        let 开始 = std::time::Instant::now();
+        let start = std::time::Instant::now();
         assert_eq!(qi_network_udp_set_timeout(b, 2000), 1);
-        let 消息 = CString::new("ping").unwrap();
-        let 发 = qi_network_udp_send_string(b, 消息.as_ptr(), 主机.as_ptr(), 端口b);
-        assert_eq!(发, 4, "B send 失败");
-        let mut 缓冲 = [0u8; 64];
-        let 收 = qi_network_udp_recv_from(
+        let msg = CString::new("ping").unwrap();
+        let send_side = qi_network_udp_send_string(b, msg.as_ptr(), host.as_ptr(), port_b);
+        assert_eq!(send_side, 4, "B send 失败");
+        let mut buf = [0u8; 64];
+        let recv_side = qi_network_udp_recv_from(
             b,
-            缓冲.as_mut_ptr(),
-            缓冲.len() as i64,
+            buf.as_mut_ptr(),
+            buf.len() as i64,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        assert_eq!(收, 4, "B recv 失败");
+        assert_eq!(recv_side, 4, "B recv 失败");
         assert!(
-            开始.elapsed() < std::time::Duration::from_secs(1),
+            start.elapsed() < std::time::Duration::from_secs(1),
             "B 的收发被 A 的阻塞 recv 冻结了 {:?} —— 池锁又被持锁 IO 攥住了",
-            开始.elapsed()
+            start.elapsed()
         );
 
         // 给 A 发一个包解除阻塞，回收线程与句柄
-        let 解 = CString::new("bye").unwrap();
+        let decoded = CString::new("bye").unwrap();
         assert_eq!(
-            qi_network_udp_send_string(b, 解.as_ptr(), 主机.as_ptr(), 端口a),
+            qi_network_udp_send_string(b, decoded.as_ptr(), host.as_ptr(), port_a),
             3
         );
-        assert_eq!(收线程.join().unwrap(), 3);
+        assert_eq!(recv_thread.join().unwrap(), 3);
         assert_eq!(qi_network_udp_close(a), 1);
         assert_eq!(qi_network_udp_close(b), 1);
     }
@@ -861,7 +861,7 @@ mod tests {
 // 这版的目的：证明 M:N 在简单 HTTP 上能拿到大幅提升。
 
 // 复用 async_runtime 模块里的全局 tokio runtime
-use crate::async_runtime::ffi::global_async_runtime as 异步运行时;
+use crate::async_runtime::ffi::global_async_runtime as async_rt;
 
 // Qi 把函数值统一包成 closure 对象传过来：
 //   offset 0..8  : trampoline 函数指针
@@ -933,7 +933,7 @@ pub extern "C" fn qi_runtime_async_serve(
     let app_addr = app_ptr as usize;
     let handler_addr = handler_fn as usize;
 
-    异步运行时().block_on(async move {
+    async_rt().block_on(async move {
         let tokio_listener = match tokio::net::TcpListener::from_std(std_listener) {
             Ok(l) => l,
             Err(_) => return,
@@ -1296,7 +1296,7 @@ pub extern "C" fn qi_network_async_tcp_connect(
         unsafe { CStr::from_ptr(host).to_string_lossy().to_string() }
     };
 
-    异步运行时().spawn(async move {
+    async_rt().spawn(async move {
         let addr = format!("{}:{}", host_str, port);
         match TokioTcpStream::connect(&addr).await {
             Ok(stream) => {
@@ -1339,7 +1339,7 @@ pub extern "C" fn qi_network_async_tcp_read_bytes(
         buffer_size as usize
     };
 
-    异步运行时().spawn(async move {
+    async_rt().spawn(async move {
         let mut buf = vec![0u8; buf_size];
         let mut s = stream.lock().await;
         match s.read(&mut buf).await {
@@ -1386,7 +1386,7 @@ pub extern "C" fn qi_network_async_tcp_write_bytes(
         None => return fail_immediately(f_ptr, format!("invalid bytes handle {}", bytes_handle)),
     };
 
-    异步运行时().spawn(async move {
+    async_rt().spawn(async move {
         let mut s = stream.lock().await;
         match s.write_all(&data).await {
             Ok(()) => {
@@ -1447,7 +1447,7 @@ pub extern "C" fn qi_network_async_tcp_listen(
         unsafe { CStr::from_ptr(host).to_string_lossy().to_string() }
     };
 
-    异步运行时().spawn(async move {
+    async_rt().spawn(async move {
         let addr = format!("{}:{}", host_str, port);
         match tokio::net::TcpListener::bind(&addr).await {
             Ok(listener) => {
@@ -1486,7 +1486,7 @@ pub extern "C" fn qi_network_async_tcp_accept(
         }
     };
 
-    异步运行时().spawn(async move {
+    async_rt().spawn(async move {
         match listener.accept().await {
             Ok((stream, _addr)) => {
                 let _ = stream.set_nodelay(true);

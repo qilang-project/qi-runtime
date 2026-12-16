@@ -92,39 +92,39 @@ pub struct WebSocketFrame {
 /// 挪进 tls_client（阻塞读不持状态机锁）—— 两支都满足
 /// 「recv 阻塞时可并发 send」，上层逻辑一行不用分情况。
 pub enum Transport {
-    明文(TcpStream),
-    加密(Box<crate::io::tls_client::TlsClientStream>),
+    Plain(TcpStream),
+    Encrypted(Box<crate::io::tls_client::TlsClientStream>),
 }
 
 impl Transport {
     /// 握手期用：写完整一段（此时还没有并发，两支都直写）
-    fn handshake_write(&self, 数据: &[u8]) -> Result<(), std::io::Error> {
+    fn handshake_write(&self, data: &[u8]) -> Result<(), std::io::Error> {
         match self {
-            Transport::明文(s) => {
-                let mut 写 = s;
-                写.write_all(数据)?;
-                写.flush()
+            Transport::Plain(s) => {
+                let mut writer = s;
+                writer.write_all(data)?;
+                writer.flush()
             }
-            Transport::加密(t) => t.send(数据),
+            Transport::Encrypted(t) => t.send(data),
         }
     }
 
     /// 握手期用：阻塞读一批字节追加进 出，返回追加了多少
-    fn handshake_read(&self, 出: &mut Vec<u8>) -> Result<usize, std::io::Error> {
+    fn handshake_read(&self, out: &mut Vec<u8>) -> Result<usize, std::io::Error> {
         match self {
-            Transport::明文(s) => {
-                let mut 块 = [0u8; 1024];
-                let n = (&mut &*s).read(&mut 块)?;
-                出.extend_from_slice(&块[..n]);
+            Transport::Plain(s) => {
+                let mut chunk = [0u8; 1024];
+                let n = (&mut &*s).read(&mut chunk)?;
+                out.extend_from_slice(&chunk[..n]);
                 Ok(n)
             }
-            Transport::加密(t) => t.pump(出, None),
+            Transport::Encrypted(t) => t.pump(out, None),
         }
     }
 }
 
 pub struct WebSocketConnection {
-    传输: Transport,
+    transport: Transport,
     is_server: bool, // true = 服务器端, false = 客户端
     is_connected: std::sync::atomic::AtomicBool,
     send_lock: Mutex<()>,
@@ -134,7 +134,7 @@ pub struct WebSocketConnection {
     /// 同一个报文段。握手那次 read 是按缓冲区大小读的，会把第一帧一起吃掉；
     /// 不留着的话 recv_frame 就永远在等一个已经被丢掉的帧 —— 表现为连上了却
     /// 收不到任何东西，且时有时无（取决于两次写有没有被合包）。
-    预读: Mutex<Vec<u8>>,
+    prefetch: Mutex<Vec<u8>>,
 }
 
 impl WebSocketConnection {
@@ -149,50 +149,50 @@ impl WebSocketConnection {
         is_server: bool,
         pending: Vec<u8>,
     ) -> Self {
-        Self::from_transport(Transport::明文(stream), is_server, pending)
+        Self::from_transport(Transport::Plain(stream), is_server, pending)
     }
 
     /// 通用构造：明文或 TLS 都走这儿
-    pub fn from_transport(传输值: Transport, is_server: bool, pending: Vec<u8>) -> Self {
+    pub fn from_transport(transport_val: Transport, is_server: bool, pending: Vec<u8>) -> Self {
         WebSocketConnection {
-            传输: 传输值,
+            transport: transport_val,
             is_server,
             is_connected: std::sync::atomic::AtomicBool::new(true),
             send_lock: Mutex::new(()),
-            预读: Mutex::new(pending),
+            prefetch: Mutex::new(pending),
         }
     }
 
     /// 读满 buf：先把 预读 里剩的用掉，不够再从 socket 读
     fn read_exact_buf(&self, buf: &mut [u8]) -> Result<(), std::io::Error> {
-        let mut 已填 = 0usize;
+        let mut filled = 0usize;
         {
-            let mut 剩 = self.预读.lock().unwrap_or_else(|e| e.into_inner());
-            if !剩.is_empty() {
-                已填 = 剩.len().min(buf.len());
-                buf[..已填].copy_from_slice(&剩[..已填]);
-                剩.drain(..已填);
+            let mut rem = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            if !rem.is_empty() {
+                filled = rem.len().min(buf.len());
+                buf[..filled].copy_from_slice(&rem[..filled]);
+                rem.drain(..filled);
             }
         }
-        if 已填 < buf.len() {
-            match &self.传输 {
-                Transport::明文(s) => {
-                    let mut 读 = s;
-                    读.read_exact(&mut buf[已填..])?;
+        if filled < buf.len() {
+            match &self.transport {
+                Transport::Plain(s) => {
+                    let mut reader = s;
+                    reader.read_exact(&mut buf[filled..])?;
                 }
                 // TLS 收不到「正好 n 字节」这种粒度：解密是按记录来的，一次泵出
                 // 的明文可能多于也可能少于所需。多的存回 预读，少的接着泵。
-                Transport::加密(t) => {
-                    let mut 明文: Vec<u8> = Vec::new();
-                    while 明文.len() < buf.len() - 已填 {
-                        t.pump(&mut 明文, None)?;
+                Transport::Encrypted(t) => {
+                    let mut plaintext: Vec<u8> = Vec::new();
+                    while plaintext.len() < buf.len() - filled {
+                        t.pump(&mut plaintext, None)?;
                     }
-                    let 要的 = buf.len() - 已填;
-                    buf[已填..].copy_from_slice(&明文[..要的]);
-                    if 明文.len() > 要的 {
-                        let mut 剩 = self.预读.lock().unwrap_or_else(|e| e.into_inner());
+                    let needed = buf.len() - filled;
+                    buf[filled..].copy_from_slice(&plaintext[..needed]);
+                    if plaintext.len() > needed {
+                        let mut rem = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
                         // 追加在**末尾**：预读里原有的字节比这批更早到
-                        剩.extend_from_slice(&明文[要的..]);
+                        rem.extend_from_slice(&plaintext[needed..]);
                     }
                 }
             }
@@ -208,10 +208,10 @@ impl WebSocketConnection {
     /// 半个帧留在缓冲区里，后面每一帧都错位。
     ///
     /// 超时只在这一个字节上生效，读到之后立刻清掉，所以 recv_frame 仍是纯阻塞的。
-    fn wait_readable(&self, 毫秒: u64) -> Result<bool, std::io::Error> {
+    fn wait_readable(&self, millis: u64) -> Result<bool, std::io::Error> {
         {
-            let 剩 = self.预读.lock().unwrap_or_else(|e| e.into_inner());
-            if !剩.is_empty() {
+            let rem = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            if !rem.is_empty() {
                 return Ok(true);
             }
         }
@@ -222,21 +222,22 @@ impl WebSocketConnection {
         // 把第一次的 0 当成超时返回 false，上层 接收文本超时 就会返回空串，
         // 调用方按「对端断了」处理。小帧一次读完记录看不出问题，几十 KB 的帧
         // 必然中途「读断」：wss 上收得到小文本帧、一遇到音频帧就断，正是这个。
-        if let Transport::加密(t) = &self.传输 {
-            let 截止 = std::time::Instant::now() + std::time::Duration::from_millis(毫秒.max(1));
+        if let Transport::Encrypted(t) = &self.transport {
+            let cutoff =
+                std::time::Instant::now() + std::time::Duration::from_millis(millis.max(1));
             loop {
-                let 余 = 截止.saturating_duration_since(std::time::Instant::now());
-                if 余.is_zero() {
+                let remainder = cutoff.saturating_duration_since(std::time::Instant::now());
+                if remainder.is_zero() {
                     return Ok(false);
                 }
-                let mut 明文: Vec<u8> = Vec::new();
-                match t.pump(&mut 明文, Some(余)) {
+                let mut plaintext: Vec<u8> = Vec::new();
+                match t.pump(&mut plaintext, Some(remainder)) {
                     Ok(_) => {
-                        if 明文.is_empty() {
+                        if plaintext.is_empty() {
                             continue; // 只收到半条记录，还没到截止时间，接着等
                         }
-                        let mut 剩 = self.预读.lock().unwrap_or_else(|e| e.into_inner());
-                        剩.extend_from_slice(&明文);
+                        let mut rem = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+                        rem.extend_from_slice(&plaintext);
                         return Ok(true);
                     }
                     Err(e)
@@ -249,22 +250,22 @@ impl WebSocketConnection {
                 }
             }
         }
-        let 明文流 = match &self.传输 {
-            Transport::明文(s) => s,
-            Transport::加密(_) => unreachable!("上面已提前返回"),
+        let plain_stream = match &self.transport {
+            Transport::Plain(s) => s,
+            Transport::Encrypted(_) => unreachable!("上面已提前返回"),
         };
-        明文流.set_read_timeout(Some(std::time::Duration::from_millis(毫秒.max(1))))?;
-        let mut 一字节 = [0u8; 1];
-        let 结果 = (&mut &*明文流).read(&mut 一字节);
-        let _ = 明文流.set_read_timeout(None);
-        match 结果 {
+        plain_stream.set_read_timeout(Some(std::time::Duration::from_millis(millis.max(1))))?;
+        let mut one_byte = [0u8; 1];
+        let result = (&mut &*plain_stream).read(&mut one_byte);
+        let _ = plain_stream.set_read_timeout(None);
+        match result {
             Ok(0) => Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "对端已关闭",
             )),
             Ok(_) => {
-                let mut 剩 = self.预读.lock().unwrap_or_else(|e| e.into_inner());
-                剩.insert(0, 一字节[0]);
+                let mut rem = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+                rem.insert(0, one_byte[0]);
                 Ok(true)
             }
             // Unix 上超时是 WouldBlock，Windows 上是 TimedOut
@@ -318,14 +319,14 @@ impl WebSocketConnection {
         }
 
         // send_lock 只护「写」这一段，防并发广播帧交错；不挡 recv。
-        let _发送守卫 = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
-        match &self.传输 {
-            Transport::明文(s) => {
-                let mut 写 = s;
-                写.write_all(&frame)?;
-                写.flush()?;
+        let _send_guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match &self.transport {
+            Transport::Plain(s) => {
+                let mut writer = s;
+                writer.write_all(&frame)?;
+                writer.flush()?;
             }
-            Transport::加密(t) => t.send(&frame)?,
+            Transport::Encrypted(t) => t.send(&frame)?,
         }
         Ok(())
     }
@@ -432,12 +433,12 @@ impl WebSocketConnection {
     /// 循环永远醒不过来，几个连接就把服务端占满。
     pub fn disconnect(&self) {
         self.mark_disconnected();
-        match &self.传输 {
-            Transport::明文(s) => {
+        match &self.transport {
+            Transport::Plain(s) => {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
             // TLS 先发 close_notify 再断，让对端知道是正常收尾而不是被截断
-            Transport::加密(t) => t.close(),
+            Transport::Encrypted(t) => t.close(),
         }
     }
 }
@@ -634,16 +635,16 @@ pub extern "C" fn qi_websocket_accept(host: *const c_char, port: u16) -> i64 {
     // 创建 WebSocket 连接
     let ws_conn = WebSocketConnection::from_upgraded_stream(stream, true);
 
-    let mut 句柄计数 = get_ws_handle_counter().lock().unwrap();
-    *句柄计数 += 1;
-    let 句柄 = *句柄计数;
+    let mut handle_counter = get_ws_handle_counter().lock().unwrap();
+    *handle_counter += 1;
+    let handle = *handle_counter;
 
     get_ws_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(句柄, Arc::new(ws_conn));
+        .insert(handle, Arc::new(ws_conn));
 
-    句柄
+    handle
 }
 
 /// 服务器端: 从已存在的 TcpStream 升级为 WebSocket
@@ -685,16 +686,16 @@ pub extern "C" fn qi_websocket_upgrade_connection(
     // 创建 WebSocket 连接
     let ws_conn = WebSocketConnection::from_upgraded_stream(stream, true);
 
-    let mut 句柄计数 = get_ws_handle_counter().lock().unwrap();
-    *句柄计数 += 1;
-    let 句柄 = *句柄计数;
+    let mut handle_counter = get_ws_handle_counter().lock().unwrap();
+    *handle_counter += 1;
+    let handle = *handle_counter;
 
     get_ws_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(句柄, Arc::new(ws_conn));
+        .insert(handle, Arc::new(ws_conn));
 
-    句柄
+    handle
 }
 
 /// 客户端: 连接到 WebSocket 服务器
@@ -728,7 +729,7 @@ fn connect_inner(url: *const c_char, headers_json: *const c_char) -> i64 {
         Some(parsed) => parsed,
         None => return -2,
     };
-    let 要加密 = url_str.trim().starts_with("wss://");
+    let use_tls = url_str.trim().starts_with("wss://");
 
     // 连接到服务器
     let addr = format!("{}:{}", host, port);
@@ -738,13 +739,13 @@ fn connect_inner(url: *const c_char, headers_json: *const c_char) -> i64 {
     };
 
     // wss:// 先把 TLS 谈好，之后 WebSocket 握手是在密文通道里跑的
-    let 传输值 = if 要加密 {
+    let transport_val = if use_tls {
         match crate::io::tls_client::TlsClientStream::handshake(stream, &host) {
-            Ok(t) => Transport::加密(Box::new(t)),
+            Ok(t) => Transport::Encrypted(Box::new(t)),
             Err(_) => return -7,
         }
     } else {
-        Transport::明文(stream)
+        Transport::Plain(stream)
     };
 
     // 生成随机 key
@@ -752,28 +753,28 @@ fn connect_inner(url: *const c_char, headers_json: *const c_char) -> i64 {
 
     // 额外头。Host/Upgrade/Connection/Sec-WebSocket-* 由我们自己写，
     // 调用方给的同名头忽略掉 —— 让业务能覆盖握手语义只会带来难查的坏连接。
-    let mut 额外 = String::new();
+    let mut extra = String::new();
     if !headers_json.is_null() {
-        let 文本 = unsafe { CStr::from_ptr(headers_json).to_string_lossy() };
-        if let Ok(serde_json::Value::Object(表)) = serde_json::from_str(&文本) {
-            for (k, v) in 表 {
-                let 小写 = k.to_lowercase();
-                if 小写 == "host"
-                    || 小写 == "upgrade"
-                    || 小写 == "connection"
-                    || 小写.starts_with("sec-websocket-")
+        let text = unsafe { CStr::from_ptr(headers_json).to_string_lossy() };
+        if let Ok(serde_json::Value::Object(table)) = serde_json::from_str(&text) {
+            for (k, v) in table {
+                let lower = k.to_lowercase();
+                if lower == "host"
+                    || lower == "upgrade"
+                    || lower == "connection"
+                    || lower.starts_with("sec-websocket-")
                 {
                     continue;
                 }
                 // 头值里塞 \r\n 就能注入任意头，必须挡（HTTP 头注入）
-                let 值 = match v {
+                let val = match v {
                     serde_json::Value::String(s) => s,
-                    其它 => 其它.to_string(),
+                    other_item => other_item.to_string(),
                 };
-                if k.contains(['\r', '\n']) || 值.contains(['\r', '\n']) {
+                if k.contains(['\r', '\n']) || val.contains(['\r', '\n']) {
                     return -8;
                 }
-                额外.push_str(&format!("{}: {}\r\n", k, 值));
+                extra.push_str(&format!("{}: {}\r\n", k, val));
             }
         }
     }
@@ -786,10 +787,10 @@ fn connect_inner(url: *const c_char, headers_json: *const c_char) -> i64 {
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {}\r\n\
          Sec-WebSocket-Version: 13\r\n{}\r\n",
-        path, host, port, key, 额外
+        path, host, port, key, extra
     );
 
-    if 传输值.handshake_write(request.as_bytes()).is_err() {
+    if transport_val.handshake_write(request.as_bytes()).is_err() {
         return -4;
     }
 
@@ -799,30 +800,30 @@ fn connect_inner(url: *const c_char, headers_json: *const c_char) -> i64 {
     // TCP 会把两者合进同一个报文段。所以要循环读到 \r\n\r\n，并且把响应之后
     // 多读到的字节交给连接对象留着 —— 丢掉的话第一帧就没了，recv 永远在等一个
     // 已经被吃掉的帧（表现为连上却收不到东西，而且时有时无）。
-    let mut 已收: Vec<u8> = Vec::with_capacity(1024);
-    let 响应结尾;
+    let mut received: Vec<u8> = Vec::with_capacity(1024);
+    let resp_tail;
     loop {
-        match 传输值.handshake_read(&mut 已收) {
+        match transport_val.handshake_read(&mut received) {
             Ok(0) => {
                 // TLS 可能只收到协议层记录、还没解出明文，继续泵；
                 // 明文那支读到 0 就是对端在握手中途关了
-                if matches!(传输值, Transport::明文(_)) {
+                if matches!(transport_val, Transport::Plain(_)) {
                     return -5;
                 }
             }
             Ok(_) => {}
             Err(_) => return -5,
         }
-        if let Some(pos) = find_header_end(&已收) {
-            响应结尾 = pos;
+        if let Some(pos) = find_header_end(&received) {
+            resp_tail = pos;
             break;
         }
-        if 已收.len() > 64 * 1024 {
+        if received.len() > 64 * 1024 {
             return -5; // 响应头大得离谱，当作坏数据
         }
     }
 
-    let response_str = String::from_utf8_lossy(&已收[..响应结尾]);
+    let response_str = String::from_utf8_lossy(&received[..resp_tail]);
 
     // 验证响应
     if !response_str.contains("101") || !response_str.to_lowercase().contains("upgrade") {
@@ -830,21 +831,21 @@ fn connect_inner(url: *const c_char, headers_json: *const c_char) -> i64 {
     }
 
     // 响应之后的字节属于 WebSocket 帧流，留给 recv_frame 先消费
-    let 预读 = 已收[响应结尾..].to_vec();
+    let prefetch = received[resp_tail..].to_vec();
 
     // 创建 WebSocket 连接
-    let ws_conn = WebSocketConnection::from_transport(传输值, false, 预读);
+    let ws_conn = WebSocketConnection::from_transport(transport_val, false, prefetch);
 
-    let mut 句柄计数 = get_ws_handle_counter().lock().unwrap();
-    *句柄计数 += 1;
-    let 句柄 = *句柄计数;
+    let mut handle_counter = get_ws_handle_counter().lock().unwrap();
+    *handle_counter += 1;
+    let handle = *handle_counter;
 
     get_ws_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(句柄, Arc::new(ws_conn));
+        .insert(handle, Arc::new(ws_conn));
 
-    句柄
+    handle
 }
 
 /// 解析 WebSocket URL
@@ -970,17 +971,19 @@ pub extern "C" fn qi_websocket_recv_text(handle: i64) -> *mut c_char {
         return crate::stdlib::qi_str::rc_cstr_from_str("");
     };
     // 分片累积缓冲：浏览器发大消息时会切成 FIN=0 的首帧 + 若干 Continuation
-    let mut 拼接: Vec<u8> = Vec::new();
-    let mut 拼接中 = false;
+    let mut assembled: Vec<u8> = Vec::new();
+    let mut pending_text = false;
     loop {
         match conn.recv_frame() {
-            Ok(frame) => match handle_one_frame(&conn, handle, frame, &mut 拼接, &mut 拼接中) {
-                FrameResult::完整(text) => {
-                    return crate::stdlib::qi_str::rc_cstr_from_string(text)
+            Ok(frame) => {
+                match handle_one_frame(&conn, handle, frame, &mut assembled, &mut pending_text) {
+                    FrameResult::Complete(text) => {
+                        return crate::stdlib::qi_str::rc_cstr_from_string(text)
+                    }
+                    FrameResult::Continue => continue,
+                    FrameResult::Closed => return crate::stdlib::qi_str::rc_cstr_from_str(""),
                 }
-                FrameResult::继续 => continue,
-                FrameResult::结束 => return crate::stdlib::qi_str::rc_cstr_from_str(""),
-            },
+            }
             Err(_) => {
                 // 读取错误（对端 FIN / 连接重置）：同样要摘掉，否则 fd 泄漏
                 conn.disconnect();
@@ -994,9 +997,9 @@ pub extern "C" fn qi_websocket_recv_text(handle: i64) -> *mut c_char {
 }
 
 enum FrameResult {
-    完整(String),
-    继续,
-    结束,
+    Complete(String),
+    Continue,
+    Closed,
 }
 
 /// 一帧的处置，含**分片重组**。
@@ -1010,16 +1013,16 @@ fn handle_one_frame(
     conn: &WebSocketConnection,
     handle: i64,
     frame: WebSocketFrame,
-    拼接: &mut Vec<u8>,
-    拼接中: &mut bool,
+    assembled: &mut Vec<u8>,
+    pending_text: &mut bool,
 ) -> FrameResult {
     // 控制帧可以插在分片中间，不能打断累积
     if frame.opcode == WebSocketOpcode::Ping {
         let _ = conn.send_pong(&frame.payload);
-        return FrameResult::继续;
+        return FrameResult::Continue;
     }
     if frame.opcode == WebSocketOpcode::Pong {
-        return FrameResult::继续;
+        return FrameResult::Continue;
     }
     if frame.opcode == WebSocketOpcode::Close {
         // 收到关闭帧：回一个 Close 再切断，并把池条目摘掉。
@@ -1028,7 +1031,7 @@ fn handle_one_frame(
         let _ = conn.send_close(1000, "");
         conn.disconnect();
         remove_ws(handle);
-        return FrameResult::结束;
+        return FrameResult::Closed;
     }
 
     match frame.opcode {
@@ -1036,33 +1039,33 @@ fn handle_one_frame(
             if frame.fin {
                 // 常态：一帧就是一条完整消息
                 return match String::from_utf8(frame.payload) {
-                    Ok(text) => FrameResult::完整(text),
-                    Err(_) => FrameResult::继续,
+                    Ok(text) => FrameResult::Complete(text),
+                    Err(_) => FrameResult::Continue,
                 };
             }
             // 分片首帧
-            拼接.clear();
-            拼接.extend_from_slice(&frame.payload);
-            *拼接中 = true;
-            FrameResult::继续
+            assembled.clear();
+            assembled.extend_from_slice(&frame.payload);
+            *pending_text = true;
+            FrameResult::Continue
         }
         WebSocketOpcode::Continuation => {
-            if !*拼接中 {
-                return FrameResult::继续; // 没有首帧的续帧：协议错，忽略
+            if !*pending_text {
+                return FrameResult::Continue; // 没有首帧的续帧：协议错，忽略
             }
-            拼接.extend_from_slice(&frame.payload);
+            assembled.extend_from_slice(&frame.payload);
             if !frame.fin {
-                return FrameResult::继续;
+                return FrameResult::Continue;
             }
-            *拼接中 = false;
-            let 全部 = std::mem::take(拼接);
-            match String::from_utf8(全部) {
-                Ok(text) => FrameResult::完整(text),
-                Err(_) => FrameResult::继续,
+            *pending_text = false;
+            let all_items = std::mem::take(assembled);
+            match String::from_utf8(all_items) {
+                Ok(text) => FrameResult::Complete(text),
+                Err(_) => FrameResult::Continue,
             }
         }
         // Binary 走 qi_websocket_recv，这里不管
-        _ => FrameResult::继续,
+        _ => FrameResult::Continue,
     }
 }
 
@@ -1080,7 +1083,7 @@ pub extern "C" fn qi_websocket_recv_text_timeout(handle: i64, timeout_ms: i64) -
     let Some(conn) = get_ws(handle) else {
         return crate::stdlib::qi_str::rc_cstr_from_str("");
     };
-    let 毫秒 = if timeout_ms <= 0 {
+    let millis = if timeout_ms <= 0 {
         1
     } else {
         timeout_ms as u64
@@ -1089,10 +1092,10 @@ pub extern "C" fn qi_websocket_recv_text_timeout(handle: i64, timeout_ms: i64) -
     //
     // 超时的语义是「这一轮没等到**完整消息**」：分片收到一半时超时，
     // 已收的片会丢掉 —— 调用方下一轮重新等就是了，不会把半条消息当完整的用。
-    let mut 拼接: Vec<u8> = Vec::new();
-    let mut 拼接中 = false;
+    let mut assembled: Vec<u8> = Vec::new();
+    let mut pending_text = false;
     loop {
-        match conn.wait_readable(毫秒) {
+        match conn.wait_readable(millis) {
             Ok(true) => {}
             // 超时：连接完好，只是没消息
             Ok(false) => return crate::stdlib::qi_str::rc_cstr_from_str(""),
@@ -1103,13 +1106,15 @@ pub extern "C" fn qi_websocket_recv_text_timeout(handle: i64, timeout_ms: i64) -
             }
         }
         match conn.recv_frame() {
-            Ok(frame) => match handle_one_frame(&conn, handle, frame, &mut 拼接, &mut 拼接中) {
-                FrameResult::完整(text) => {
-                    return crate::stdlib::qi_str::rc_cstr_from_string(text)
+            Ok(frame) => {
+                match handle_one_frame(&conn, handle, frame, &mut assembled, &mut pending_text) {
+                    FrameResult::Complete(text) => {
+                        return crate::stdlib::qi_str::rc_cstr_from_string(text)
+                    }
+                    FrameResult::Continue => continue,
+                    FrameResult::Closed => return crate::stdlib::qi_str::rc_cstr_from_str(""),
                 }
-                FrameResult::继续 => continue,
-                FrameResult::结束 => return crate::stdlib::qi_str::rc_cstr_from_str(""),
-            },
+            }
             Err(_) => {
                 conn.disconnect();
                 remove_ws(handle);
@@ -1208,16 +1213,16 @@ pub extern "C" fn qi_websocket_register_tcp(tcp_handle: i64, is_server: i64) -> 
     // 创建 WebSocket 连接
     let ws_conn = WebSocketConnection::from_upgraded_stream(stream, is_server == 1);
 
-    let mut 句柄计数 = get_ws_handle_counter().lock().unwrap();
-    *句柄计数 += 1;
-    let 句柄 = *句柄计数;
+    let mut handle_counter = get_ws_handle_counter().lock().unwrap();
+    *handle_counter += 1;
+    let handle = *handle_counter;
 
     get_ws_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(句柄, Arc::new(ws_conn));
+        .insert(handle, Arc::new(ws_conn));
 
-    句柄
+    handle
 }
 
 /// 从 WebSocket 连接池中移除连接但不关闭底层 TCP
@@ -1240,11 +1245,14 @@ mod tests {
     /// 真跑一遍握手后的连接：用一对 TcpStream 当两端，服务端侧发帧，
     /// 看 处理一帧 的重组逻辑对不对。
     fn make_pair() -> (WebSocketConnection, std::net::TcpStream) {
-        let 监听 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let 地址 = 监听.local_addr().expect("addr");
-        let 客户 = std::net::TcpStream::connect(地址).expect("connect");
-        let (服务, _) = 监听.accept().expect("accept");
-        (WebSocketConnection::from_upgraded_stream(服务, true), 客户)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let peer = std::net::TcpStream::connect(addr).expect("connect");
+        let (service, _) = listener.accept().expect("accept");
+        (
+            WebSocketConnection::from_upgraded_stream(service, true),
+            peer,
+        )
     }
 
     /// 客户端方向的帧（带 mask，和浏览器一样）
@@ -1277,73 +1285,66 @@ mod tests {
     #[test]
     fn test_fragmented_msg_reassembled() {
         use std::io::Write;
-        let (服务, mut 客户) = make_pair();
-        客户
-            .write_all(&client_frame(0x1, false, b"{\"a\":1,"))
+        let (service, mut peer) = make_pair();
+        peer.write_all(&client_frame(0x1, false, b"{\"a\":1,"))
             .expect("写首片");
-        客户
-            .write_all(&client_frame(0x0, false, b"\"b\":2,"))
+        peer.write_all(&client_frame(0x0, false, b"\"b\":2,"))
             .expect("写中片");
-        客户
-            .write_all(&client_frame(0x0, true, b"\"c\":3}"))
+        peer.write_all(&client_frame(0x0, true, b"\"c\":3}"))
             .expect("写尾片");
 
-        let mut 拼接 = Vec::new();
-        let mut 拼接中 = false;
-        let mut 出 = None;
+        let mut assembled = Vec::new();
+        let mut pending_text = false;
+        let mut out = None;
         for _ in 0..3 {
-            let frame = 服务.recv_frame().expect("收帧");
-            if let FrameResult::完整(text) =
-                handle_one_frame(&服务, 0, frame, &mut 拼接, &mut 拼接中)
+            let frame = service.recv_frame().expect("收帧");
+            if let FrameResult::Complete(text) =
+                handle_one_frame(&service, 0, frame, &mut assembled, &mut pending_text)
             {
-                出 = Some(text);
+                out = Some(text);
             }
         }
-        assert_eq!(出.as_deref(), Some("{\"a\":1,\"b\":2,\"c\":3}"));
+        assert_eq!(out.as_deref(), Some("{\"a\":1,\"b\":2,\"c\":3}"));
     }
 
     /// 控制帧可以插在分片中间，不能打断累积（协议允许，浏览器也真会这么干）
     #[test]
     fn test_ping_mid_fragment_preserves_reassembly() {
         use std::io::Write;
-        let (服务, mut 客户) = make_pair();
-        客户
-            .write_all(&client_frame(0x1, false, "前".as_bytes()))
+        let (service, mut peer) = make_pair();
+        peer.write_all(&client_frame(0x1, false, "前".as_bytes()))
             .expect("首片");
-        客户
-            .write_all(&client_frame(0x9, true, b"ping"))
+        peer.write_all(&client_frame(0x9, true, b"ping"))
             .expect("ping");
-        客户
-            .write_all(&client_frame(0x0, true, "后".as_bytes()))
+        peer.write_all(&client_frame(0x0, true, "后".as_bytes()))
             .expect("尾片");
 
-        let mut 拼接 = Vec::new();
-        let mut 拼接中 = false;
-        let mut 出 = None;
+        let mut assembled = Vec::new();
+        let mut pending_text = false;
+        let mut out = None;
         for _ in 0..3 {
-            let frame = 服务.recv_frame().expect("收帧");
-            if let FrameResult::完整(text) =
-                handle_one_frame(&服务, 0, frame, &mut 拼接, &mut 拼接中)
+            let frame = service.recv_frame().expect("收帧");
+            if let FrameResult::Complete(text) =
+                handle_one_frame(&service, 0, frame, &mut assembled, &mut pending_text)
             {
-                出 = Some(text);
+                out = Some(text);
             }
         }
-        assert_eq!(出.as_deref(), Some("前后"));
+        assert_eq!(out.as_deref(), Some("前后"));
     }
 
     /// 不分片的常态一帧照旧
     #[test]
     fn test_single_frame_msg() {
         use std::io::Write;
-        let (服务, mut 客户) = make_pair();
-        客户
-            .write_all(&client_frame(0x1, true, b"hello"))
+        let (service, mut peer) = make_pair();
+        peer.write_all(&client_frame(0x1, true, b"hello"))
             .expect("写");
-        let frame = 服务.recv_frame().expect("收帧");
-        let mut 拼接 = Vec::new();
-        let mut 拼接中 = false;
-        match handle_one_frame(&服务, 0, frame, &mut 拼接, &mut 拼接中) {
-            FrameResult::完整(t) => assert_eq!(t, "hello"),
+        let frame = service.recv_frame().expect("收帧");
+        let mut assembled = Vec::new();
+        let mut pending_text = false;
+        match handle_one_frame(&service, 0, frame, &mut assembled, &mut pending_text) {
+            FrameResult::Complete(t) => assert_eq!(t, "hello"),
             _ => panic!("单帧就该直接给出完整消息"),
         }
     }
@@ -1352,16 +1353,16 @@ mod tests {
     #[test]
     fn test_large_single_frame_64bit_len() {
         use std::io::Write;
-        let 大 = "x".repeat(200_000);
-        let (服务, mut 客户) = make_pair();
+        let large_buf = "x".repeat(200_000);
+        let (service, mut peer) = make_pair();
         std::thread::spawn(move || {
-            let _ = 客户.write_all(&client_frame(0x1, true, 大.as_bytes()));
+            let _ = peer.write_all(&client_frame(0x1, true, large_buf.as_bytes()));
         });
-        let frame = 服务.recv_frame().expect("收帧");
-        let mut 拼接 = Vec::new();
-        let mut 拼接中 = false;
-        match handle_one_frame(&服务, 0, frame, &mut 拼接, &mut 拼接中) {
-            FrameResult::完整(t) => assert_eq!(t.len(), 200_000),
+        let frame = service.recv_frame().expect("收帧");
+        let mut assembled = Vec::new();
+        let mut pending_text = false;
+        match handle_one_frame(&service, 0, frame, &mut assembled, &mut pending_text) {
+            FrameResult::Complete(t) => assert_eq!(t.len(), 200_000),
             _ => panic!("大单帧要一次给全"),
         }
     }

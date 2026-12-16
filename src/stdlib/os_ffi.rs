@@ -272,16 +272,16 @@ pub extern "C" fn qi_os_exit(code: i32) {
 /// 而且「没有任何环境变量」和「取不到」都是空串，分不出来。
 #[no_mangle]
 pub extern "C" fn qi_os_environ() -> i64 {
-    let 表 = crate::stdlib::list::qi_list_string_create();
+    let table = crate::stdlib::list::qi_list_string_create();
     for (key, value) in env::vars() {
-        let 条目 = match std::ffi::CString::new(format!("{}={}", key, value)) {
+        let entry_item = match std::ffi::CString::new(format!("{}={}", key, value)) {
             Ok(c) => c,
             // 环境变量里带 NUL 是不可能的，真遇到就跳过而不是丢掉整张表
             Err(_) => continue,
         };
-        crate::stdlib::list::qi_list_string_push(表, 条目.as_ptr());
+        crate::stdlib::list::qi_list_string_push(table, entry_item.as_ptr());
     }
-    表
+    table
 }
 
 /// 从 .env 文件加载环境变量
@@ -368,15 +368,15 @@ pub extern "C" fn qi_os_list_dir(path: *const c_char) -> i64 {
             Err(_) => return -1,
         };
 
-        let 表 = crate::stdlib::list::qi_list_string_create();
+        let table = crate::stdlib::list::qi_list_string_create();
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() {
                 if let Ok(c) = std::ffi::CString::new(name) {
-                    crate::stdlib::list::qi_list_string_push(表, c.as_ptr());
+                    crate::stdlib::list::qi_list_string_push(table, c.as_ptr());
                 }
             }
         }
-        表
+        table
     }
 }
 

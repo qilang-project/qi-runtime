@@ -35,7 +35,7 @@ fn start_bg_reaper() {
     GC_STOP.store(false, Ordering::SeqCst);
     // 默认 10ms：短间隔让每次后台收集时堆还小、扫得快、停顿短（实测尾延迟 ~12ms，
     // 对比 25ms 的 ~65ms / 50ms 的 ~265ms）。QI_GC_INTERVAL_MS 可覆盖。
-    let 间隔毫秒: u64 = std::env::var("QI_GC_INTERVAL_MS")
+    let interval_ms: u64 = std::env::var("QI_GC_INTERVAL_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -43,7 +43,7 @@ fn start_bg_reaper() {
     // 增量阈值：自上次收集以来新分配超过这么多字节就收一次（默认 64MB，QI_GC_DELTA_MB 可调）。
     // 这样每次收集前堆增长被封顶，收集始终是小扫描——避免堆涨到占用阈值(820MB)才收那一下巨扫
     // 造成的 ~1s 尾尖。占用比阈值(should_collect)作为额外兜底。
-    let 增量字节: usize = std::env::var("QI_GC_DELTA_MB")
+    let delta_bytes: usize = std::env::var("QI_GC_DELTA_MB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0)
@@ -53,21 +53,21 @@ fn start_bg_reaper() {
     let handle = std::thread::Builder::new()
         .name("qi-gc".to_string())
         .spawn(move || {
-            let mut 上次累计: usize = 0;
+            let mut prev_total: usize = 0;
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(间隔毫秒));
+                std::thread::sleep(std::time::Duration::from_millis(interval_ms));
                 if GC_STOP.load(Ordering::Relaxed) {
                     break;
                 }
                 unsafe {
                     if let Some(rt) = RUNTIME.as_ref() {
                         if let Ok(g) = rt.read() {
-                            let 累计 = g.memory_manager.total_allocated_bytes();
-                            if 累计.saturating_sub(上次累计) > 增量字节
+                            let acc = g.memory_manager.total_allocated_bytes();
+                            if acc.saturating_sub(prev_total) > delta_bytes
                                 || g.memory_manager.should_collect()
                             {
                                 let _ = g.memory_manager.collect();
-                                上次累计 = 累计;
+                                prev_total = acc;
                             }
                         }
                     }
@@ -212,7 +212,7 @@ extern "C" fn print_flush_at_exit() {
 }
 
 /// 追加一段打印内容；`换行` 为真或内容含 '\n' 时整个缓冲一次 write_all 刷出。
-fn line_print_segment(args: std::fmt::Arguments<'_>, 换行: bool) {
+fn line_print_segment(args: std::fmt::Arguments<'_>, newline: bool) {
     PRINT_ATEXIT_ONCE.call_once(|| unsafe {
         libc::atexit(print_flush_at_exit);
     });
@@ -220,23 +220,23 @@ fn line_print_segment(args: std::fmt::Arguments<'_>, 换行: bool) {
     THREAD_LINE_BUF.with(|cell| {
         // 先在缓冲锁内拼完、取出（take），释放缓冲锁后再拿 stdout 锁写 ——
         // 两把锁不嵌套，与 flush_stdout 无死锁风险
-        let 完整行: Option<String> = {
+        let full_line: Option<String> = {
             let mut buf = cell.lock().unwrap_or_else(|e| e.into_inner());
             use std::fmt::Write as _;
             let _ = buf.write_fmt(args);
-            if 换行 {
+            if newline {
                 buf.push('\n');
             }
-            if 换行 || buf.contains('\n') {
+            if newline || buf.contains('\n') {
                 Some(std::mem::take(&mut *buf))
             } else {
                 None
             }
         };
-        if let Some(行) = 完整行 {
+        if let Some(row) = full_line {
             use std::io::Write as _;
             let mut out = std::io::stdout().lock();
-            let _ = out.write_all(行.as_bytes()); // 单次 write：行级原子
+            let _ = out.write_all(row.as_bytes()); // 单次 write：行级原子
             let _ = out.flush();
         }
     });
@@ -246,19 +246,19 @@ fn line_print_segment(args: std::fmt::Arguments<'_>, 换行: bool) {
 #[no_mangle]
 pub extern "C" fn qi_runtime_flush_stdout() {
     // 先各自取出内容再统一写，锁不嵌套
-    let mut 待写 = String::new();
+    let mut to_write = String::new();
     if let Ok(reg) = PRINT_LINE_BUFFERS.lock() {
         for buf in reg.iter() {
             let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
             if !b.is_empty() {
-                待写.push_str(&std::mem::take(&mut *b));
+                to_write.push_str(&std::mem::take(&mut *b));
             }
         }
     }
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();
-    if !待写.is_empty() {
-        let _ = out.write_all(待写.as_bytes());
+    if !to_write.is_empty() {
+        let _ = out.write_all(to_write.as_bytes());
     }
     let _ = out.flush();
 }

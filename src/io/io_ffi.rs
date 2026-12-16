@@ -34,12 +34,12 @@ pub extern "C" fn qi_io_read_file(path: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(路径)];
+        let path = CStr::from_ptr(path).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(path)];
 
-        let 模块 = get_file_module();
-        match 模块.execute_op(FileOp::读取, &参数) {
-            Ok(StdlibValue::String(内容)) => crate::stdlib::qi_str::rc_cstr_from_string(内容),
+        let module = get_file_module();
+        match module.execute_op(FileOp::Read, &params) {
+            Ok(StdlibValue::String(content)) => crate::stdlib::qi_str::rc_cstr_from_string(content),
             _ => empty(),
         }
     }
@@ -53,12 +53,12 @@ pub extern "C" fn qi_io_write_file(path: *const c_char, content: *const c_char) 
     }
 
     unsafe {
-        let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
-        let 内容 = CStr::from_ptr(content).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(路径), StdlibValue::String(内容)];
+        let path = CStr::from_ptr(path).to_string_lossy().to_string();
+        let content = CStr::from_ptr(content).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(path), StdlibValue::String(content)];
 
-        let 模块 = get_file_module();
-        match 模块.execute_op(FileOp::写入, &参数) {
+        let module = get_file_module();
+        match module.execute_op(FileOp::Write, &params) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -73,12 +73,12 @@ pub extern "C" fn qi_io_append_file(path: *const c_char, content: *const c_char)
     }
 
     unsafe {
-        let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
-        let 内容 = CStr::from_ptr(content).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(路径), StdlibValue::String(内容)];
+        let path = CStr::from_ptr(path).to_string_lossy().to_string();
+        let content = CStr::from_ptr(content).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(path), StdlibValue::String(content)];
 
-        let 模块 = get_file_module();
-        match 模块.execute_op(FileOp::追加, &参数) {
+        let module = get_file_module();
+        match module.execute_op(FileOp::Append, &params) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -93,11 +93,11 @@ pub extern "C" fn qi_io_delete_file(path: *const c_char) -> i64 {
     }
 
     unsafe {
-        let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(路径)];
+        let path = CStr::from_ptr(path).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(path)];
 
-        let 模块 = get_file_module();
-        match 模块.execute_op(FileOp::删除, &参数) {
+        let module = get_file_module();
+        match module.execute_op(FileOp::Delete, &params) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -114,9 +114,9 @@ pub extern "C" fn qi_io_rename(from: *const c_char, to: *const c_char) -> i64 {
     if from.is_null() || to.is_null() {
         return 0;
     }
-    let 源 = unsafe { CStr::from_ptr(from).to_string_lossy().to_string() };
-    let 目标 = unsafe { CStr::from_ptr(to).to_string_lossy().to_string() };
-    match std::fs::rename(&源, &目标) {
+    let src = unsafe { CStr::from_ptr(from).to_string_lossy().to_string() };
+    let target = unsafe { CStr::from_ptr(to).to_string_lossy().to_string() };
+    match std::fs::rename(&src, &target) {
         Ok(_) => 1,
         Err(_) => 0,
     }
@@ -130,11 +130,11 @@ pub extern "C" fn qi_io_create_file(path: *const c_char) -> i64 {
     }
 
     unsafe {
-        let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(路径)];
+        let path = CStr::from_ptr(path).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(path)];
 
-        let 模块 = get_file_module();
-        match 模块.execute_op(FileOp::创建, &参数) {
+        let module = get_file_module();
+        match module.execute_op(FileOp::Create, &params) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -149,11 +149,11 @@ pub extern "C" fn qi_io_file_exists(path: *const c_char) -> i64 {
     }
 
     unsafe {
-        let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(路径)];
+        let path = CStr::from_ptr(path).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(path)];
 
-        let 模块 = get_file_module();
-        match 模块.execute_op(FileOp::存在, &参数) {
+        let module = get_file_module();
+        match module.execute_op(FileOp::Exists, &params) {
             Ok(StdlibValue::Boolean(exists)) => {
                 if exists {
                     1
@@ -174,11 +174,11 @@ pub extern "C" fn qi_io_file_size(path: *const c_char) -> i64 {
     }
 
     unsafe {
-        let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(路径)];
+        let path = CStr::from_ptr(path).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(path)];
 
-        let 模块 = get_file_module();
-        match 模块.execute_op(FileOp::大小, &参数) {
+        let module = get_file_module();
+        match module.execute_op(FileOp::Size, &params) {
             Ok(StdlibValue::Integer(size)) => size,
             _ => -1,
         }
@@ -193,11 +193,11 @@ pub extern "C" fn qi_io_create_dir(path: *const c_char) -> i64 {
     }
 
     unsafe {
-        let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(路径)];
+        let path = CStr::from_ptr(path).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(path)];
 
-        let 模块 = get_file_module();
-        match 模块.execute_op(FileOp::CreateDir, &参数) {
+        let module = get_file_module();
+        match module.execute_op(FileOp::CreateDir, &params) {
             Ok(_) => 1,
             _ => 0,
         }
@@ -212,19 +212,19 @@ pub extern "C" fn qi_io_symlink(target: *const c_char, link_path: *const c_char)
         return 0;
     }
     unsafe {
-        let 目标 = CStr::from_ptr(target).to_string_lossy().to_string();
-        let 链接 = CStr::from_ptr(link_path).to_string_lossy().to_string();
-        let _ = std::fs::remove_file(&链接); // 幂等
+        let target = CStr::from_ptr(target).to_string_lossy().to_string();
+        let link = CStr::from_ptr(link_path).to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&link); // 幂等
         #[cfg(unix)]
         {
-            match std::os::unix::fs::symlink(&目标, &链接) {
+            match std::os::unix::fs::symlink(&target, &link) {
                 Ok(_) => 1,
                 Err(_) => 0,
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = (目标, 链接);
+            let _ = (target, link);
             0
         }
     }
@@ -238,11 +238,11 @@ pub extern "C" fn qi_io_delete_dir(path: *const c_char) -> i64 {
     }
 
     unsafe {
-        let 路径 = CStr::from_ptr(path).to_string_lossy().to_string();
-        let 参数 = vec![StdlibValue::String(路径)];
+        let path = CStr::from_ptr(path).to_string_lossy().to_string();
+        let params = vec![StdlibValue::String(path)];
 
-        let 模块 = get_file_module();
-        match 模块.execute_op(FileOp::RemoveDir, &参数) {
+        let module = get_file_module();
+        match module.execute_op(FileOp::RemoveDir, &params) {
             Ok(_) => 1,
             _ => 0,
         }

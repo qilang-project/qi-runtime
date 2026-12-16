@@ -112,34 +112,35 @@ pub extern "C" fn qi_mcp_create_server(
     }
 
     unsafe {
-        let 名称 = CStr::from_ptr(name).to_string_lossy().to_string();
-        let 版本 = CStr::from_ptr(version).to_string_lossy().to_string();
-        let 描述 = if description.is_null() || CStr::from_ptr(description).to_bytes().is_empty() {
-            None
-        } else {
-            Some(CStr::from_ptr(description).to_string_lossy().to_string())
+        let name = CStr::from_ptr(name).to_string_lossy().to_string();
+        let version = CStr::from_ptr(version).to_string_lossy().to_string();
+        let description =
+            if description.is_null() || CStr::from_ptr(description).to_bytes().is_empty() {
+                None
+            } else {
+                Some(CStr::from_ptr(description).to_string_lossy().to_string())
+            };
+
+        let config = McpServerConfig {
+            name,
+            version,
+            description,
+            protocol_version: "2025-06-18".to_string(),
         };
 
-        let 配置 = McpServerConfig {
-            名称,
-            版本,
-            描述,
-            协议版本: "2025-06-18".to_string(),
-        };
-
-        let 模块 = McpServerModule::new();
-        let 服务器 = 模块.create_server(Some(配置));
+        let module = McpServerModule::new();
+        let server = module.create_server(Some(config));
 
         // 生成新的服务器ID
-        let mut 计数器 = get_server_counter().lock().unwrap();
-        *计数器 += 1;
-        let 服务器ID = *计数器;
+        let mut counter = get_server_counter().lock().unwrap();
+        *counter += 1;
+        let server_id = *counter;
 
         // 存储服务器
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        服务器池.insert(服务器ID, 服务器);
+        let mut server_pool = get_server_pool().lock().unwrap();
+        server_pool.insert(server_id, server);
 
-        服务器ID
+        server_id
     }
 }
 
@@ -162,16 +163,16 @@ pub extern "C" fn qi_mcp_register_tool(
     }
 
     unsafe {
-        let 名称 = CStr::from_ptr(tool_name).to_string_lossy().to_string();
-        let 描述 = CStr::from_ptr(tool_description)
+        let name = CStr::from_ptr(tool_name).to_string_lossy().to_string();
+        let description = CStr::from_ptr(tool_description)
             .to_string_lossy()
             .to_string();
 
-        let 工具 = McpTool::new(名称, 描述);
+        let tool = McpTool::new(name, description);
 
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.register_tool(工具) {
+        let mut server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get_mut(&server_id) {
+            match server.register_tool(tool) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -212,19 +213,19 @@ pub extern "C" fn qi_mcp_add_tool_parameter(
     }
 
     unsafe {
-        let 工具名 = CStr::from_ptr(tool_name).to_string_lossy().to_string();
-        let 参数名 = CStr::from_ptr(param_name).to_string_lossy().to_string();
-        let 参数类型 = CStr::from_ptr(param_type).to_string_lossy().to_string();
-        let 参数描述 = CStr::from_ptr(param_description)
+        let tool_name = CStr::from_ptr(tool_name).to_string_lossy().to_string();
+        let param_name = CStr::from_ptr(param_name).to_string_lossy().to_string();
+        let param_type = CStr::from_ptr(param_type).to_string_lossy().to_string();
+        let param_desc = CStr::from_ptr(param_description)
             .to_string_lossy()
             .to_string();
-        let 是否必需 = required != 0;
+        let is_required = required != 0;
 
-        let 参数 = ToolParam::new(参数名, 参数类型, 参数描述, 是否必需);
+        let params = ToolParam::new(param_name, param_type, param_desc, is_required);
 
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.add_tool_param(&工具名, 参数) {
+        let mut server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get_mut(&server_id) {
+            match server.add_tool_param(&tool_name, params) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -258,23 +259,23 @@ pub extern "C" fn qi_mcp_register_resource(
 
     unsafe {
         let uri = CStr::from_ptr(resource_uri).to_string_lossy().to_string();
-        let 名称 = CStr::from_ptr(resource_name).to_string_lossy().to_string();
-        let 描述 = CStr::from_ptr(resource_description)
+        let name = CStr::from_ptr(resource_name).to_string_lossy().to_string();
+        let description = CStr::from_ptr(resource_description)
             .to_string_lossy()
             .to_string();
 
-        let 类型 = match resource_type {
-            0 => ResourceKind::文本,
-            1 => ResourceKind::二进制,
+        let kind = match resource_type {
+            0 => ResourceKind::Text,
+            1 => ResourceKind::Binary,
             2 => ResourceKind::JSON,
             _ => return -1,
         };
 
-        let 资源 = McpResource::new(uri, 名称, 描述, 类型);
+        let resource = McpResource::new(uri, name, description, kind);
 
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.register_resource(资源) {
+        let mut server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get_mut(&server_id) {
+            match server.register_resource(resource) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -305,19 +306,19 @@ pub extern "C" fn qi_mcp_register_prompt(
     }
 
     unsafe {
-        let 名称 = CStr::from_ptr(prompt_name).to_string_lossy().to_string();
-        let 描述 = CStr::from_ptr(prompt_description)
+        let name = CStr::from_ptr(prompt_name).to_string_lossy().to_string();
+        let description = CStr::from_ptr(prompt_description)
             .to_string_lossy()
             .to_string();
-        let 模板 = CStr::from_ptr(prompt_template)
+        let template = CStr::from_ptr(prompt_template)
             .to_string_lossy()
             .to_string();
 
-        let 提示 = McpPrompt::new(名称, 描述, 模板);
+        let prompt = McpPrompt::new(name, description, template);
 
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.register_prompt(提示) {
+        let mut server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get_mut(&server_id) {
+            match server.register_prompt(prompt) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -335,9 +336,9 @@ pub extern "C" fn qi_mcp_register_prompt(
 /// 返回: 0 成功, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_start_server(server_id: i64) -> i32 {
-    let mut 服务器池 = get_server_pool().lock().unwrap();
-    if let Some(服务器) = 服务器池.get_mut(&server_id) {
-        match 服务器.start() {
+    let mut server_pool = get_server_pool().lock().unwrap();
+    if let Some(server) = server_pool.get_mut(&server_id) {
+        match server.start() {
             Ok(_) => 0,
             Err(_) => -1,
         }
@@ -354,9 +355,9 @@ pub extern "C" fn qi_mcp_start_server(server_id: i64) -> i32 {
 /// 返回: 0 成功, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_stop_server(server_id: i64) -> i32 {
-    let mut 服务器池 = get_server_pool().lock().unwrap();
-    if let Some(服务器) = 服务器池.get_mut(&server_id) {
-        match 服务器.stop() {
+    let mut server_pool = get_server_pool().lock().unwrap();
+    if let Some(server) = server_pool.get_mut(&server_id) {
+        match server.stop() {
             Ok(_) => 0,
             Err(_) => -1,
         }
@@ -373,10 +374,10 @@ pub extern "C" fn qi_mcp_stop_server(server_id: i64) -> i32 {
 /// 返回: JSON字符串 (需要调用 qi_mcp_free_string 释放), NULL 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_get_server_info(server_id: i64) -> *mut c_char {
-    let 服务器池 = get_server_pool().lock().unwrap();
-    if let Some(服务器) = 服务器池.get(&server_id) {
-        let 信息 = 服务器.server_info();
-        let json_str = 信息.to_string();
+    let server_pool = get_server_pool().lock().unwrap();
+    if let Some(server) = server_pool.get(&server_id) {
+        let info = server.server_info();
+        let json_str = info.to_string();
         crate::stdlib::qi_str::rc_cstr_from_string(json_str)
     } else {
         std::ptr::null_mut()
@@ -391,10 +392,10 @@ pub extern "C" fn qi_mcp_get_server_info(server_id: i64) -> *mut c_char {
 /// 返回: JSON字符串 (需要调用 qi_mcp_free_string 释放), NULL 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_list_tools(server_id: i64) -> *mut c_char {
-    let 服务器池 = get_server_pool().lock().unwrap();
-    if let Some(服务器) = 服务器池.get(&server_id) {
-        let 工具列表 = 服务器.list_tools();
-        let json_str = json!(工具列表).to_string();
+    let server_pool = get_server_pool().lock().unwrap();
+    if let Some(server) = server_pool.get(&server_id) {
+        let tools = server.list_tools();
+        let json_str = json!(tools).to_string();
         crate::stdlib::qi_str::rc_cstr_from_string(json_str)
     } else {
         std::ptr::null_mut()
@@ -409,10 +410,10 @@ pub extern "C" fn qi_mcp_list_tools(server_id: i64) -> *mut c_char {
 /// 返回: JSON字符串 (需要调用 qi_mcp_free_string 释放), NULL 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_list_resources(server_id: i64) -> *mut c_char {
-    let 服务器池 = get_server_pool().lock().unwrap();
-    if let Some(服务器) = 服务器池.get(&server_id) {
-        let 资源列表 = 服务器.list_resources();
-        let json_str = json!(资源列表).to_string();
+    let server_pool = get_server_pool().lock().unwrap();
+    if let Some(server) = server_pool.get(&server_id) {
+        let resources = server.list_resources();
+        let json_str = json!(resources).to_string();
         crate::stdlib::qi_str::rc_cstr_from_string(json_str)
     } else {
         std::ptr::null_mut()
@@ -427,10 +428,10 @@ pub extern "C" fn qi_mcp_list_resources(server_id: i64) -> *mut c_char {
 /// 返回: JSON字符串 (需要调用 qi_mcp_free_string 释放), NULL 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_list_prompts(server_id: i64) -> *mut c_char {
-    let 服务器池 = get_server_pool().lock().unwrap();
-    if let Some(服务器) = 服务器池.get(&server_id) {
-        let 提示列表 = 服务器.list_prompts();
-        let json_str = json!(提示列表).to_string();
+    let server_pool = get_server_pool().lock().unwrap();
+    if let Some(server) = server_pool.get(&server_id) {
+        let prompts = server.list_prompts();
+        let json_str = json!(prompts).to_string();
         crate::stdlib::qi_str::rc_cstr_from_string(json_str)
     } else {
         std::ptr::null_mut()
@@ -456,21 +457,21 @@ pub extern "C" fn qi_mcp_call_tool(
     }
 
     unsafe {
-        let 工具名 = CStr::from_ptr(tool_name).to_string_lossy().to_string();
+        let tool_name = CStr::from_ptr(tool_name).to_string_lossy().to_string();
         let json_str = CStr::from_ptr(params_json).to_string_lossy().to_string();
 
         // 解析参数JSON
-        let 参数: HashMap<String, JsonValue> = match serde_json::from_str(&json_str) {
+        let params: HashMap<String, JsonValue> = match serde_json::from_str(&json_str) {
             Ok(params) => params,
             Err(_) => return std::ptr::null_mut(),
         };
 
-        let 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.call_tool(&工具名, &参数) {
-                Ok(结果) => {
-                    let 结果字符串 = 结果.to_string();
-                    crate::stdlib::qi_str::rc_cstr_from_string(结果字符串)
+        let server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get(&server_id) {
+            match server.call_tool(&tool_name, &params) {
+                Ok(result) => {
+                    let result_str = result.to_string();
+                    crate::stdlib::qi_str::rc_cstr_from_string(result_str)
                 }
                 Err(_) => std::ptr::null_mut(),
             }
@@ -499,20 +500,20 @@ pub extern "C" fn qi_mcp_get_prompt(
     }
 
     unsafe {
-        let 提示名 = CStr::from_ptr(prompt_name).to_string_lossy().to_string();
+        let prompt_name = CStr::from_ptr(prompt_name).to_string_lossy().to_string();
         let json_str = CStr::from_ptr(params_json).to_string_lossy().to_string();
 
         // 解析参数JSON
-        let 参数: HashMap<String, String> = match serde_json::from_str(&json_str) {
+        let params: HashMap<String, String> = match serde_json::from_str(&json_str) {
             Ok(params) => params,
             Err(_) => return std::ptr::null_mut(),
         };
 
-        let 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.get_prompt(&提示名) {
-                Ok(提示) => match 提示.render(&参数) {
-                    Ok(结果文本) => crate::stdlib::qi_str::rc_cstr_from_string(结果文本),
+        let server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get(&server_id) {
+            match server.get_prompt(&prompt_name) {
+                Ok(prompt) => match prompt.render(&params) {
+                    Ok(result_text) => crate::stdlib::qi_str::rc_cstr_from_string(result_text),
                     Err(_) => std::ptr::null_mut(),
                 },
                 Err(_) => std::ptr::null_mut(),
@@ -531,9 +532,9 @@ pub extern "C" fn qi_mcp_get_prompt(
 /// 返回: 1 运行中, 0 未运行, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_is_running(server_id: i64) -> i32 {
-    let 服务器池 = get_server_pool().lock().unwrap();
-    if let Some(服务器) = 服务器池.get(&server_id) {
-        if 服务器.is_running() {
+    let server_pool = get_server_pool().lock().unwrap();
+    if let Some(server) = server_pool.get(&server_id) {
+        if server.is_running() {
             1
         } else {
             0
@@ -551,8 +552,8 @@ pub extern "C" fn qi_mcp_is_running(server_id: i64) -> i32 {
 /// 返回: 0 成功, -1 失败
 #[no_mangle]
 pub extern "C" fn qi_mcp_destroy_server(server_id: i64) -> i32 {
-    let mut 服务器池 = get_server_pool().lock().unwrap();
-    if 服务器池.remove(&server_id).is_some() {
+    let mut server_pool = get_server_pool().lock().unwrap();
+    if server_pool.remove(&server_id).is_some() {
         0
     } else {
         -1
@@ -579,11 +580,11 @@ pub extern "C" fn qi_mcp_set_resource_text_content(
 
     unsafe {
         let uri = CStr::from_ptr(resource_uri).to_string_lossy().to_string();
-        let 内容 = CStr::from_ptr(content).to_string_lossy().to_string();
+        let content = CStr::from_ptr(content).to_string_lossy().to_string();
 
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.set_resource_text(&uri, 内容) {
+        let mut server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get_mut(&server_id) {
+            match server.set_resource_text(&uri, content) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -621,9 +622,9 @@ pub extern "C" fn qi_mcp_set_resource_json_content(
             Err(_) => return -1,
         };
 
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.set_resource_json(&uri, json_value) {
+        let mut server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get_mut(&server_id) {
+            match server.set_resource_json(&uri, json_value) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -653,9 +654,9 @@ pub extern "C" fn qi_mcp_read_resource_text(
     unsafe {
         let uri = CStr::from_ptr(resource_uri).to_string_lossy().to_string();
 
-        let 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.read_resource_text(&uri) {
+        let server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get(&server_id) {
+            match server.read_resource_text(&uri) {
                 Ok(text) => crate::stdlib::qi_str::rc_cstr_from_str(text),
                 Err(_) => std::ptr::null_mut(),
             }
@@ -685,9 +686,9 @@ pub extern "C" fn qi_mcp_read_resource_json(
     unsafe {
         let uri = CStr::from_ptr(resource_uri).to_string_lossy().to_string();
 
-        let 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.read_resource_json(&uri) {
+        let server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get(&server_id) {
+            match server.read_resource_json(&uri) {
                 Ok(json) => {
                     let json_str = json.to_string();
                     crate::stdlib::qi_str::rc_cstr_from_string(json_str)
@@ -719,12 +720,12 @@ pub extern "C" fn qi_mcp_set_tool_callback(
     }
 
     unsafe {
-        let 工具名 = CStr::from_ptr(tool_name).to_string_lossy().to_string();
-        let 回调ID = CStr::from_ptr(callback_id).to_string_lossy().to_string();
+        let tool_name = CStr::from_ptr(tool_name).to_string_lossy().to_string();
+        let callback_id = CStr::from_ptr(callback_id).to_string_lossy().to_string();
 
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.set_tool_callback_id(&工具名, 回调ID) {
+        let mut server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get_mut(&server_id) {
+            match server.set_tool_callback_id(&tool_name, callback_id) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -754,12 +755,12 @@ pub extern "C" fn qi_mcp_set_tool_callback_ptr(
     }
 
     unsafe {
-        let 工具名 = CStr::from_ptr(tool_name).to_string_lossy().to_string();
+        let tool_name = CStr::from_ptr(tool_name).to_string_lossy().to_string();
         let ptr_val = closure_obj as usize;
 
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.set_tool_callback_ptr(&工具名, ptr_val) {
+        let mut server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get_mut(&server_id) {
+            match server.set_tool_callback_ptr(&tool_name, ptr_val) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -791,7 +792,7 @@ pub extern "C" fn qi_mcp_set_tool_schema(
     }
 
     unsafe {
-        let 工具名 = CStr::from_ptr(tool_name).to_string_lossy().to_string();
+        let tool_name = CStr::from_ptr(tool_name).to_string_lossy().to_string();
         let json_str = CStr::from_ptr(schema_json).to_string_lossy().to_string();
 
         let schema: JsonValue = match serde_json::from_str(&json_str) {
@@ -799,9 +800,9 @@ pub extern "C" fn qi_mcp_set_tool_schema(
             Err(_) => return -1,
         };
 
-        let mut 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get_mut(&server_id) {
-            match 服务器.set_tool_raw_schema(&工具名, schema) {
+        let mut server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get_mut(&server_id) {
+            match server.set_tool_raw_schema(&tool_name, schema) {
                 Ok(_) => 0,
                 Err(_) => -1,
             }
@@ -825,8 +826,8 @@ pub extern "C" fn qi_mcp_set_tool_schema(
 pub extern "C" fn qi_mcp_serve_stdio(server_id: i64) -> i32 {
     // 验证服务器存在
     {
-        let 服务器池 = get_server_pool().lock().unwrap();
-        if !服务器池.contains_key(&server_id) {
+        let server_pool = get_server_pool().lock().unwrap();
+        if !server_pool.contains_key(&server_id) {
             eprintln!("[qi-mcp] 服务器 {} 不存在", server_id);
             return -1;
         }
@@ -1302,8 +1303,8 @@ fn handle_http_connection(
 pub extern "C" fn qi_mcp_serve_http(server_id: i64, host: *const c_char, port: i64) -> i32 {
     // 验证服务器存在
     {
-        let 服务器池 = get_server_pool().lock().unwrap();
-        if !服务器池.contains_key(&server_id) {
+        let server_pool = get_server_pool().lock().unwrap();
+        if !server_pool.contains_key(&server_id) {
             eprintln!("[qi-mcp-http] 服务器 {} 不存在", server_id);
             return -1;
         }
@@ -1364,12 +1365,12 @@ fn handle_request(
 
     match method {
         "initialize" => {
-            let 服务器池 = get_server_pool().lock().unwrap();
-            let 服务器 = 服务器池.get(&server_id)?;
+            let server_pool = get_server_pool().lock().unwrap();
+            let server = server_pool.get(&server_id)?;
 
-            let has_tools = !服务器.list_tools().is_empty();
-            let has_resources = !服务器.list_resources().is_empty();
-            let has_prompts = !服务器.list_prompts().is_empty();
+            let has_tools = !server.list_tools().is_empty();
+            let has_resources = !server.list_resources().is_empty();
+            let has_prompts = !server.list_prompts().is_empty();
 
             let mut caps = serde_json::Map::new();
             if has_tools {
@@ -1387,7 +1388,7 @@ fn handle_request(
             // P2: advertise logging capability
             caps.insert("logging".to_string(), json!({}));
 
-            let info = 服务器.server_info();
+            let info = server.server_info();
             let name = info["name"].as_str().unwrap_or("Qi MCP Server");
             let version = info["version"].as_str().unwrap_or("0.1.0");
 
@@ -1412,12 +1413,12 @@ fn handle_request(
         })),
 
         "tools/list" => {
-            let 服务器池 = get_server_pool().lock().unwrap();
-            let 服务器 = match 服务器池.get(&server_id) {
+            let server_pool = get_server_pool().lock().unwrap();
+            let server = match server_pool.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
-            let tools = 服务器.list_tools();
+            let tools = server.list_tools();
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
@@ -1449,12 +1450,12 @@ fn handle_request(
         }
 
         "resources/list" => {
-            let 服务器池 = get_server_pool().lock().unwrap();
-            let 服务器 = match 服务器池.get(&server_id) {
+            let server_pool = get_server_pool().lock().unwrap();
+            let server = match server_pool.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
-            let resources = 服务器.list_resources();
+            let resources = server.list_resources();
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
@@ -1468,31 +1469,31 @@ fn handle_request(
                 None => return Some(error_response(id_val, -32602, "Missing uri")),
             };
 
-            let 服务器池 = get_server_pool().lock().unwrap();
-            let 服务器 = match 服务器池.get(&server_id) {
+            let server_pool = get_server_pool().lock().unwrap();
+            let server = match server_pool.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
 
-            match 服务器.get_resource(&uri) {
+            match server.get_resource(&uri) {
                 Ok(res) => {
-                    let content = match &res.内容 {
-                        Some(super::mcp::ResourceContent::文本(t)) => json!({
+                    let content = match &res.content {
+                        Some(super::mcp::ResourceContent::Text(t)) => json!({
                             "uri": res.uri,
                             "text": t,
-                            "mimeType": res.mime类型.as_deref().unwrap_or("text/plain")
+                            "mimeType": res.mime_type.as_deref().unwrap_or("text/plain")
                         }),
                         Some(super::mcp::ResourceContent::JSON(j)) => json!({
                             "uri": res.uri,
                             "text": j.to_string(),
                             "mimeType": "application/json"
                         }),
-                        Some(super::mcp::ResourceContent::二进制(b)) => {
+                        Some(super::mcp::ResourceContent::Binary(b)) => {
                             use base64::Engine;
                             json!({
                                 "uri": res.uri,
                                 "blob": base64::engine::general_purpose::STANDARD.encode(b),
-                                "mimeType": res.mime类型.as_deref().unwrap_or("application/octet-stream")
+                                "mimeType": res.mime_type.as_deref().unwrap_or("application/octet-stream")
                             })
                         }
                         None => json!({"uri": res.uri, "text": "", "mimeType": "text/plain"}),
@@ -1508,12 +1509,12 @@ fn handle_request(
         }
 
         "prompts/list" => {
-            let 服务器池 = get_server_pool().lock().unwrap();
-            let 服务器 = match 服务器池.get(&server_id) {
+            let server_pool = get_server_pool().lock().unwrap();
+            let server = match server_pool.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
-            let prompts = 服务器.list_prompts();
+            let prompts = server.list_prompts();
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
@@ -1536,14 +1537,14 @@ fn handle_request(
                 }
             }
 
-            let 服务器池 = get_server_pool().lock().unwrap();
-            let 服务器 = match 服务器池.get(&server_id) {
+            let server_pool = get_server_pool().lock().unwrap();
+            let server = match server_pool.get(&server_id) {
                 Some(s) => s,
                 None => return Some(error_response(id_val, -32603, "Server not found")),
             };
 
-            match 服务器.get_prompt(&name) {
-                Ok(提示) => match 提示.render(&args_map) {
+            match server.get_prompt(&name) {
+                Ok(prompt) => match prompt.render(&args_map) {
                     Ok(filled) => Some(json!({
                         "jsonrpc": "2.0",
                         "id": id_val,
@@ -1570,7 +1571,7 @@ fn handle_request(
             {
                 let mut pool = get_server_pool().lock().unwrap();
                 if let Some(srv) = pool.get_mut(&server_id) {
-                    srv.日志级别 = level.clone();
+                    srv.log_level = level.clone();
                 }
             }
             eprintln!("[qi-mcp] logging/setLevel → {}", level);
@@ -1611,10 +1612,10 @@ fn error_response(id: &JsonValue, code: i64, message: &str) -> JsonValue {
 fn invoke_tool(server_id: i64, tool_name: &str, arguments: &JsonValue) -> Result<String, String> {
     // 获取工具的回调指针 (Qi 闭包对象地址)
     let closure_ptr = {
-        let 服务器池 = get_server_pool().lock().unwrap();
-        if let Some(服务器) = 服务器池.get(&server_id) {
-            match 服务器.get_tool(tool_name) {
-                Ok(工具) => 工具.回调指针,
+        let server_pool = get_server_pool().lock().unwrap();
+        if let Some(server) = server_pool.get(&server_id) {
+            match server.get_tool(tool_name) {
+                Ok(tool) => tool.callback_ptr,
                 Err(_) => return Err(format!("Tool not found: {}", tool_name)),
             }
         } else {
@@ -1673,9 +1674,9 @@ fn invoke_tool(server_id: i64, tool_name: &str, arguments: &JsonValue) -> Result
         HashMap::new()
     };
 
-    let 服务器池 = get_server_pool().lock().unwrap();
-    if let Some(服务器) = 服务器池.get(&server_id) {
-        match 服务器.call_tool(tool_name, &params_map) {
+    let server_pool = get_server_pool().lock().unwrap();
+    if let Some(server) = server_pool.get(&server_id) {
+        match server.call_tool(tool_name, &params_map) {
             Ok(result) => Ok(result.to_string()),
             Err(e) => Err(e.to_string()),
         }
@@ -1855,56 +1856,56 @@ mod tests {
 
     #[test]
     fn test_create_server() {
-        let 名称 = CString::new("测试服务器").unwrap();
-        let 版本 = CString::new("1.0.0").unwrap();
-        let 描述 = CString::new("测试描述").unwrap();
+        let name = CString::new("测试服务器").unwrap();
+        let version = CString::new("1.0.0").unwrap();
+        let description = CString::new("测试描述").unwrap();
 
-        let 服务器ID = qi_mcp_create_server(名称.as_ptr(), 版本.as_ptr(), 描述.as_ptr());
+        let server_id = qi_mcp_create_server(name.as_ptr(), version.as_ptr(), description.as_ptr());
 
-        assert!(服务器ID > 0);
+        assert!(server_id > 0);
 
         // 清理
-        qi_mcp_destroy_server(服务器ID);
+        qi_mcp_destroy_server(server_id);
     }
 
     #[test]
     fn test_register_tool() {
-        let 名称 = CString::new("测试服务器").unwrap();
-        let 版本 = CString::new("1.0.0").unwrap();
-        let 描述 = CString::new("").unwrap();
+        let name = CString::new("测试服务器").unwrap();
+        let version = CString::new("1.0.0").unwrap();
+        let description = CString::new("").unwrap();
 
-        let 服务器ID = qi_mcp_create_server(名称.as_ptr(), 版本.as_ptr(), 描述.as_ptr());
+        let server_id = qi_mcp_create_server(name.as_ptr(), version.as_ptr(), description.as_ptr());
 
-        let 工具名 = CString::new("echo").unwrap();
-        let 工具描述 = CString::new("回显工具").unwrap();
+        let tool_name = CString::new("echo").unwrap();
+        let tool_desc = CString::new("回显工具").unwrap();
 
-        let 结果 = qi_mcp_register_tool(服务器ID, 工具名.as_ptr(), 工具描述.as_ptr());
+        let result = qi_mcp_register_tool(server_id, tool_name.as_ptr(), tool_desc.as_ptr());
 
-        assert_eq!(结果, 0);
+        assert_eq!(result, 0);
 
         // 清理
-        qi_mcp_destroy_server(服务器ID);
+        qi_mcp_destroy_server(server_id);
     }
 
     #[test]
     fn test_start_stop_server() {
-        let 名称 = CString::new("测试服务器").unwrap();
-        let 版本 = CString::new("1.0.0").unwrap();
-        let 描述 = CString::new("").unwrap();
+        let name = CString::new("测试服务器").unwrap();
+        let version = CString::new("1.0.0").unwrap();
+        let description = CString::new("").unwrap();
 
-        let 服务器ID = qi_mcp_create_server(名称.as_ptr(), 版本.as_ptr(), 描述.as_ptr());
+        let server_id = qi_mcp_create_server(name.as_ptr(), version.as_ptr(), description.as_ptr());
 
         // 启动服务器
-        let 启动结果 = qi_mcp_start_server(服务器ID);
-        assert_eq!(启动结果, 0);
-        assert_eq!(qi_mcp_is_running(服务器ID), 1);
+        let start_result = qi_mcp_start_server(server_id);
+        assert_eq!(start_result, 0);
+        assert_eq!(qi_mcp_is_running(server_id), 1);
 
         // 停止服务器
-        let 停止结果 = qi_mcp_stop_server(服务器ID);
-        assert_eq!(停止结果, 0);
-        assert_eq!(qi_mcp_is_running(服务器ID), 0);
+        let stop_result = qi_mcp_stop_server(server_id);
+        assert_eq!(stop_result, 0);
+        assert_eq!(qi_mcp_is_running(server_id), 0);
 
         // 清理
-        qi_mcp_destroy_server(服务器ID);
+        qi_mcp_destroy_server(server_id);
     }
 }

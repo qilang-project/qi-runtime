@@ -45,12 +45,12 @@ fn get_client_config() -> Arc<ClientConfig> {
             // 用编进二进制的 Mozilla 根证书，不读系统钥匙串：
             // 交叉编译出来的 Linux 二进制要能在任何机器上直接跑，
             // 依赖系统证书库会在最小化容器里悄悄失败。
-            let mut 根 = RootCertStore::empty();
-            根.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            add_extra_roots(&mut 根);
+            let mut root = RootCertStore::empty();
+            root.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            add_extra_roots(&mut root);
             Arc::new(
                 ClientConfig::builder()
-                    .with_root_certificates(根)
+                    .with_root_certificates(root)
                     .with_no_client_auth(),
             )
         })
@@ -66,9 +66,9 @@ fn get_client_config() -> Arc<ClientConfig> {
 /// QI_TLS_CA_FILE/SSL_CERT_FILE 额外根）交给 reqwest，行为与 0.12 时一致。
 /// ALPN 要自己设：预配置的 ClientConfig reqwest 不会再动，不设就协商不出 h2。
 pub(crate) fn build_http_client() -> reqwest::blocking::ClientBuilder {
-    let mut 配置 = (*get_client_config()).clone();
-    配置.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    reqwest::blocking::Client::builder().tls_backend_preconfigured(配置)
+    let mut config = (*get_client_config()).clone();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    reqwest::blocking::Client::builder().tls_backend_preconfigured(config)
 }
 
 /// 额外信任的根证书（PEM）：`QI_TLS_CA_FILE`，没设就看 `SSL_CERT_FILE`。
@@ -116,18 +116,18 @@ pub struct TlsClientStream {
 
 impl TlsClientStream {
     /// 在已连上的 TCP 上完成 TLS 握手。域名用于 SNI 与证书校验。
-    pub fn handshake(socket: TcpStream, 域名: &str) -> Result<Self, std::io::Error> {
-        Self::handshake_with(socket, 域名, get_client_config())
+    pub fn handshake(socket: TcpStream, domain: &str) -> Result<Self, std::io::Error> {
+        Self::handshake_with(socket, domain, get_client_config())
     }
 
     fn handshake_with(
         mut socket: TcpStream,
-        域名: &str,
+        domain: &str,
         config: Arc<ClientConfig>,
     ) -> Result<Self, std::io::Error> {
-        let 名 = ServerName::try_from(域名.to_string())
+        let nm = ServerName::try_from(domain.to_string())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "域名无效"))?;
-        let mut conn = ClientConnection::new(config, 名)
+        let mut conn = ClientConnection::new(config, nm)
             .map_err(|e| std::io::Error::other(format!("TLS 初始化失败: {e}")))?;
 
         // 握手期是纯同步的、还没有别的协程碰这条连接，可以放心用 complete_io
@@ -149,13 +149,15 @@ impl TlsClientStream {
     /// 把 Ok(0) 当成「超时/无数据」会让大帧永远读不出来：小帧一次读完记录
     /// 所以看着正常，几十 KB 的帧必然中途「读断」。
     pub fn pump(
-        &self, 出: &mut Vec<u8>, 超时: Option<Duration>
+        &self,
+        out: &mut Vec<u8>,
+        timeout: Option<Duration>,
     ) -> Result<usize, std::io::Error> {
-        let mut 密文 = [0u8; 16384];
+        let mut ciphertext = [0u8; 16384];
         // ★ 阻塞发生在这里，**没有持有 conn 锁**
-        self.socket.set_read_timeout(超时)?;
-        let n = (&self.socket).read(&mut 密文);
-        if 超时.is_some() {
+        self.socket.set_read_timeout(timeout)?;
+        let n = (&self.socket).read(&mut ciphertext);
+        if timeout.is_some() {
             let _ = self.socket.set_read_timeout(None);
         }
         let n = match n {
@@ -170,7 +172,7 @@ impl TlsClientStream {
         };
 
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let 原长 = 出.len();
+        let orig_len = out.len();
 
         // ⚠ read_tls **不保证吃完整个游标**：它有内部缓冲上限，一次只收下一部分，
         // 返回值才是真正收下的字节数。喂一次就把 密文 丢掉的话，剩下的字节永远
@@ -180,40 +182,40 @@ impl TlsClientStream {
         //
         // 所以要循环喂，并且**每喂一轮就把明文排空** —— 不排空的话 rustls 的
         // 缓冲一直是满的，read_tls 会一直收下 0 字节，死循环。
-        let mut 已喂 = 0usize;
-        while 已喂 < n {
-            let mut 游标 = std::io::Cursor::new(&密文[已喂..n]);
-            let 本轮 = conn.read_tls(&mut 游标)?;
-            if 本轮 == 0 {
+        let mut fed = 0usize;
+        while fed < n {
+            let mut cursor = std::io::Cursor::new(&ciphertext[fed..n]);
+            let round_bytes = conn.read_tls(&mut cursor)?;
+            if round_bytes == 0 {
                 // 缓冲满且排不空（对端还没发完一条完整记录）—— 留着下次再喂，
                 // 但这批剩下的字节已经读出 socket 了，只能先解出来再说
                 break;
             }
-            已喂 += 本轮;
+            fed += round_bytes;
             conn.process_new_packets()
                 .map_err(|e| std::io::Error::other(format!("TLS 解密失败: {e}")))?;
             // read_to_end 在没有明文时返回 WouldBlock（数据已在内存里，不阻塞），
             // 错误无所谓：已读到的字节 read_to_end 会保留在 出 里
-            let _ = conn.reader().read_to_end(出);
+            let _ = conn.reader().read_to_end(out);
         }
 
         // 解包可能让状态机想回话（告警、密钥更新），顺手吐出去
         while conn.wants_write() {
             conn.write_tls(&mut &self.socket)?;
         }
-        Ok(出.len() - 原长)
+        Ok(out.len() - orig_len)
     }
 
     /// 加密并发送。持锁很短，且不阻塞在读上。
-    pub fn send(&self, 数据: &[u8]) -> Result<(), std::io::Error> {
+    pub fn send(&self, data: &[u8]) -> Result<(), std::io::Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // ⚠ 不能一把 write_all：rustls 的明文发送缓冲有上限（默认 64 KiB），
         // 满了 write 就收下 0 字节，write_all 随即报 WriteZero —— 小帧没事，
         // 一过 64 KiB 的帧（大段文本、音频）就整帧发不出去，连接被判坏。
         // 所以每塞一批就把密文吐到 socket，腾出缓冲再塞下一批。
         let mut sent = 0usize;
-        while sent < 数据.len() {
-            let n = conn.writer().write(&数据[sent..])?;
+        while sent < data.len() {
+            let n = conn.writer().write(&data[sent..])?;
             sent += n;
             let mut flushed = false;
             while conn.wants_write() {

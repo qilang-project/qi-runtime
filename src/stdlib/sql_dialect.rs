@@ -58,7 +58,7 @@ fn is_ident_byte(b: u8) -> bool {
 ///
 /// 返回改写后的 SQL；遇到不该改的位置原样保留。无法可靠判定时返回 `Err`。
 pub fn rewrite_to_pg_placeholders(sql: &str) -> Result<String, String> {
-    rewrite_to_pg_placeholders_counted(sql).map(|(改写后, _)| 改写后)
+    rewrite_to_pg_placeholders_counted(sql).map(|(rewritten, _)| rewritten)
 }
 
 /// 同 [`改写为PG占位符`]，另外给出本次改写产生的占位符个数。
@@ -66,137 +66,139 @@ pub fn rewrite_to_pg_placeholders(sql: &str) -> Result<String, String> {
 /// 驱动层拿它校验实参个数 —— 传少了直接读到垃圾寄存器这种事在本仓已经出过一次。
 /// 注意：SQL 本来就是 `$n` 写法（不含 `?`）时个数为 0，因为那种 SQL 不经过改写。
 pub fn rewrite_to_pg_placeholders_counted(sql: &str) -> Result<(String, usize), String> {
-    let 字节 = sql.as_bytes();
-    if !字节.contains(&b'?') {
+    let bytes = sql.as_bytes();
+    if !bytes.contains(&b'?') {
         return Ok((sql.to_string(), 0));
     }
 
-    let 长 = 字节.len();
-    let mut 出: Vec<u8> = Vec::with_capacity(长 + 8);
+    let length = bytes.len();
+    let mut out: Vec<u8> = Vec::with_capacity(length + 8);
     let mut i = 0usize;
-    let mut 序号 = 0usize;
-    let mut 有美元占位符 = false;
+    let mut seq = 0usize;
+    let mut has_dollar_placeholder = false;
 
-    while i < 长 {
-        let c = 字节[i];
+    while i < length {
+        let c = bytes[i];
         match c {
-            b'\'' => i = copy_single_quoted(字节, i, &mut 出, false)?,
+            b'\'' => i = copy_single_quoted(bytes, i, &mut out, false)?,
 
             // E'…' / e'…'：PG 里只有这种串认反斜杠转义，普通 '…' 不认
             // （standard_conforming_strings 默认 on）。区分开才能正确判断串在哪结束。
             b'E' | b'e'
-                if i + 1 < 长
-                    && 字节[i + 1] == b'\''
-                    && (i == 0 || !is_ident_byte(字节[i - 1])) =>
+                if i + 1 < length
+                    && bytes[i + 1] == b'\''
+                    && (i == 0 || !is_ident_byte(bytes[i - 1])) =>
             {
-                出.push(c);
-                i = copy_single_quoted(字节, i + 1, &mut 出, true)?;
+                out.push(c);
+                i = copy_single_quoted(bytes, i + 1, &mut out, true)?;
             }
 
-            b'"' => i = copy_delimited_ident(字节, i, &mut 出, b'"')?,
+            b'"' => i = copy_delimited_ident(bytes, i, &mut out, b'"')?,
 
             // 反引号是 MySQL 的标识符定界符。这层输出是给 PG 的、按说不该出现，
             // 但同一条 SQL 常量在应用里可能两个后端共用，跳过它有益无害。
-            b'`' => i = copy_delimited_ident(字节, i, &mut 出, b'`')?,
+            b'`' => i = copy_delimited_ident(bytes, i, &mut out, b'`')?,
 
-            b'-' if i + 1 < 长 && 字节[i + 1] == b'-' => i = copy_line_comment(字节, i, &mut 出),
+            b'-' if i + 1 < length && bytes[i + 1] == b'-' => {
+                i = copy_line_comment(bytes, i, &mut out)
+            }
 
-            b'/' if i + 1 < 长 && 字节[i + 1] == b'*' => {
-                i = copy_block_comment(字节, i, &mut 出)?
+            b'/' if i + 1 < length && bytes[i + 1] == b'*' => {
+                i = copy_block_comment(bytes, i, &mut out)?
             }
 
             b'$' => {
-                if i + 1 < 长 && 字节[i + 1].is_ascii_digit() {
-                    有美元占位符 = true;
-                    出.push(b'$');
+                if i + 1 < length && bytes[i + 1].is_ascii_digit() {
+                    has_dollar_placeholder = true;
+                    out.push(b'$');
                     i += 1;
-                    while i < 长 && 字节[i].is_ascii_digit() {
-                        出.push(字节[i]);
+                    while i < length && bytes[i].is_ascii_digit() {
+                        out.push(bytes[i]);
                         i += 1;
                     }
-                } else if let Some(标签末) = dollar_quote_start(字节, i) {
-                    i = copy_dollar_quoted(字节, i, 标签末, &mut 出)?;
+                } else if let Some(tag_end) = dollar_quote_start(bytes, i) {
+                    i = copy_dollar_quoted(bytes, i, tag_end, &mut out)?;
                 } else {
-                    出.push(b'$');
+                    out.push(b'$');
                     i += 1;
                 }
             }
 
             // jsonpath exists：`数据 @? '$.a'`
-            b'@' if i + 1 < 长 && 字节[i + 1] == b'?' => {
-                出.extend_from_slice(b"@?");
+            b'@' if i + 1 < length && bytes[i + 1] == b'?' => {
+                out.extend_from_slice(b"@?");
                 i += 2;
             }
 
-            b'?' => match 字节.get(i + 1).copied() {
+            b'?' => match bytes.get(i + 1).copied() {
                 Some(b'?') => {
                     // pgjdbc/PDO 的转义：?? 还原成一个字面 ?（jsonb exists 运算符）
-                    出.push(b'?');
+                    out.push(b'?');
                     i += 2;
                 }
                 Some(b'|') | Some(b'&') => {
                     return Err(format!(
                         "SQL 里出现裸的 `?{}`，无法判断是 jsonb 运算符还是占位符：\
                          写成 `??{}` 转义，或改用 jsonb_exists_any / jsonb_exists_all 函数",
-                        字节[i + 1] as char,
-                        字节[i + 1] as char
+                        bytes[i + 1] as char,
+                        bytes[i + 1] as char
                     ));
                 }
                 _ => {
-                    序号 += 1;
-                    出.push(b'$');
-                    出.extend_from_slice(序号.to_string().as_bytes());
+                    seq += 1;
+                    out.push(b'$');
+                    out.extend_from_slice(seq.to_string().as_bytes());
                     i += 1;
                 }
             },
 
             _ => {
-                出.push(c);
+                out.push(c);
                 i += 1;
             }
         }
     }
 
-    if 有美元占位符 && 序号 > 0 {
+    if has_dollar_placeholder && seq > 0 {
         return Err("同一条 SQL 里混用了 $n 与 ? 两种占位符，序号会撞车：请统一成 ?".to_string());
     }
 
     // 只在 ASCII 边界上切割和插入，多字节字符不会被劈开
-    let 改写后 = String::from_utf8(出).map_err(|_| "改写结果不是合法 UTF-8".to_string())?;
-    Ok((改写后, 序号))
+    let rewritten = String::from_utf8(out).map_err(|_| "改写结果不是合法 UTF-8".to_string())?;
+    Ok((rewritten, seq))
 }
 
 /// 抄一段 `'…'`。`起` 指向开头的单引号，返回结束引号之后的下标。
 ///
 /// `双写转义` 是 SQL 标准的 `''`，任何方言都得认；`反斜杠转义` 只对 `E'…'` 开。
 fn copy_single_quoted(
-    字节: &[u8],
-    起: usize,
-    出: &mut Vec<u8>,
-    反斜杠转义: bool,
+    bytes: &[u8],
+    start_pos: usize,
+    out: &mut Vec<u8>,
+    backslash_escape: bool,
 ) -> Result<usize, String> {
-    let 长 = 字节.len();
-    出.push(b'\'');
-    let mut j = 起 + 1;
-    while j < 长 {
-        let c = 字节[j];
-        if 反斜杠转义 && c == b'\\' && j + 1 < 长 {
-            出.push(c);
-            出.push(字节[j + 1]);
+    let length = bytes.len();
+    out.push(b'\'');
+    let mut j = start_pos + 1;
+    while j < length {
+        let c = bytes[j];
+        if backslash_escape && c == b'\\' && j + 1 < length {
+            out.push(c);
+            out.push(bytes[j + 1]);
             j += 2;
             continue;
         }
         if c == b'\'' {
-            if j + 1 < 长 && 字节[j + 1] == b'\'' {
-                出.push(b'\'');
-                出.push(b'\'');
+            if j + 1 < length && bytes[j + 1] == b'\'' {
+                out.push(b'\'');
+                out.push(b'\'');
                 j += 2;
                 continue;
             }
-            出.push(b'\'');
+            out.push(b'\'');
             return Ok(j + 1);
         }
-        出.push(c);
+        out.push(c);
         j += 1;
     }
     Err("SQL 里有未闭合的字符串字面量（'）".to_string())
@@ -204,34 +206,37 @@ fn copy_single_quoted(
 
 /// 抄一段定界标识符：`"…"`（SQL 标准 / PG）或 `` `…` ``（MySQL）。两者都用「双写」转义定界符。
 fn copy_delimited_ident(
-    字节: &[u8], 起: usize, 出: &mut Vec<u8>, 界: u8
+    bytes: &[u8],
+    start_pos: usize,
+    out: &mut Vec<u8>,
+    bound: u8,
 ) -> Result<usize, String> {
-    let 长 = 字节.len();
-    出.push(界);
-    let mut j = 起 + 1;
-    while j < 长 {
-        let c = 字节[j];
-        if c == 界 {
-            if j + 1 < 长 && 字节[j + 1] == 界 {
-                出.push(界);
-                出.push(界);
+    let length = bytes.len();
+    out.push(bound);
+    let mut j = start_pos + 1;
+    while j < length {
+        let c = bytes[j];
+        if c == bound {
+            if j + 1 < length && bytes[j + 1] == bound {
+                out.push(bound);
+                out.push(bound);
                 j += 2;
                 continue;
             }
-            出.push(界);
+            out.push(bound);
             return Ok(j + 1);
         }
-        出.push(c);
+        out.push(c);
         j += 1;
     }
-    Err(format!("SQL 里有未闭合的定界标识符（{}）", 界 as char))
+    Err(format!("SQL 里有未闭合的定界标识符（{}）", bound as char))
 }
 
 /// 抄 `-- …` 到行尾。换行本身留给主循环，省得处理 `\r\n`。
-fn copy_line_comment(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> usize {
-    let mut j = 起;
-    while j < 字节.len() && 字节[j] != b'\n' {
-        出.push(字节[j]);
+fn copy_line_comment(bytes: &[u8], start_pos: usize, out: &mut Vec<u8>) -> usize {
+    let mut j = start_pos;
+    while j < bytes.len() && bytes[j] != b'\n' {
+        out.push(bytes[j]);
         j += 1;
     }
     j
@@ -239,27 +244,27 @@ fn copy_line_comment(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> usize {
 
 /// 抄 `/* … */`。PG 的块注释**可以嵌套**（和 C 不同），所以要数深度，
 /// 否则 `/* a /* ? */ b */` 会在第一个 `*/` 就以为注释结束，把后面的 `?` 当占位符改掉。
-fn copy_block_comment(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> Result<usize, String> {
-    let 长 = 字节.len();
-    let mut 深 = 0usize;
-    let mut j = 起;
-    while j < 长 {
-        if 字节[j] == b'/' && j + 1 < 长 && 字节[j + 1] == b'*' {
-            深 += 1;
-            出.extend_from_slice(b"/*");
+fn copy_block_comment(bytes: &[u8], start_pos: usize, out: &mut Vec<u8>) -> Result<usize, String> {
+    let length = bytes.len();
+    let mut depth = 0usize;
+    let mut j = start_pos;
+    while j < length {
+        if bytes[j] == b'/' && j + 1 < length && bytes[j + 1] == b'*' {
+            depth += 1;
+            out.extend_from_slice(b"/*");
             j += 2;
             continue;
         }
-        if 字节[j] == b'*' && j + 1 < 长 && 字节[j + 1] == b'/' {
-            深 -= 1;
-            出.extend_from_slice(b"*/");
+        if bytes[j] == b'*' && j + 1 < length && bytes[j + 1] == b'/' {
+            depth -= 1;
+            out.extend_from_slice(b"*/");
             j += 2;
-            if 深 == 0 {
+            if depth == 0 {
                 return Ok(j);
             }
             continue;
         }
-        出.push(字节[j]);
+        out.push(bytes[j]);
         j += 1;
     }
     Err("SQL 里有未闭合的块注释（/*）".to_string())
@@ -268,19 +273,19 @@ fn copy_block_comment(字节: &[u8], 起: usize, 出: &mut Vec<u8>) -> Result<us
 /// `起` 指向 `$`。若这里是美元引用串的开定界符（`$$` 或 `$标签$`），返回定界符之后的下标。
 ///
 /// 标签首字符不能是数字 —— 正是这一条把 `$1` 挡在外面，让它继续被当作 PG 占位符。
-fn dollar_quote_start(字节: &[u8], 起: usize) -> Option<usize> {
-    let 长 = 字节.len();
-    let mut j = 起 + 1;
-    if j < 长 && 字节[j] == b'$' {
+fn dollar_quote_start(bytes: &[u8], start_pos: usize) -> Option<usize> {
+    let length = bytes.len();
+    let mut j = start_pos + 1;
+    if j < length && bytes[j] == b'$' {
         return Some(j + 1);
     }
-    if j >= 长 || 字节[j].is_ascii_digit() || !is_ident_byte(字节[j]) {
+    if j >= length || bytes[j].is_ascii_digit() || !is_ident_byte(bytes[j]) {
         return None;
     }
-    while j < 长 && is_ident_byte(字节[j]) {
+    while j < length && is_ident_byte(bytes[j]) {
         j += 1;
     }
-    if j < 长 && 字节[j] == b'$' {
+    if j < length && bytes[j] == b'$' {
         Some(j + 1)
     } else {
         None
@@ -290,24 +295,24 @@ fn dollar_quote_start(字节: &[u8], 起: usize) -> Option<usize> {
 /// 抄 `$标签$ … $标签$`。内容一字不动 —— 里面通常是 PL/pgSQL 函数体，
 /// 什么字符都可能有。
 fn copy_dollar_quoted(
-    字节: &[u8],
-    起: usize,
-    标签末: usize,
-    出: &mut Vec<u8>,
+    bytes: &[u8],
+    start_pos: usize,
+    tag_end: usize,
+    out: &mut Vec<u8>,
 ) -> Result<usize, String> {
-    let 定界 = &字节[起..标签末];
-    let mut j = 标签末;
-    while j + 定界.len() <= 字节.len() {
-        if &字节[j..j + 定界.len()] == 定界 {
-            let 末 = j + 定界.len();
-            出.extend_from_slice(&字节[起..末]);
-            return Ok(末);
+    let delimiter = &bytes[start_pos..tag_end];
+    let mut j = tag_end;
+    while j + delimiter.len() <= bytes.len() {
+        if &bytes[j..j + delimiter.len()] == delimiter {
+            let end_idx = j + delimiter.len();
+            out.extend_from_slice(&bytes[start_pos..end_idx]);
+            return Ok(end_idx);
         }
         j += 1;
     }
     Err(format!(
         "SQL 里有未闭合的美元引用字符串（{}）",
-        String::from_utf8_lossy(定界)
+        String::from_utf8_lossy(delimiter)
     ))
 }
 
@@ -368,10 +373,10 @@ mod tests {
 
     #[test]
     fn test_count_matches_rewrite() {
-        let (改写后, 个数) =
+        let (rewritten, item_count) =
             rewrite_to_pg_placeholders_counted("UPDATE t SET a=?, b=? WHERE id=?").unwrap();
-        assert_eq!(改写后, "UPDATE t SET a=$1, b=$2 WHERE id=$3");
-        assert_eq!(个数, 3);
+        assert_eq!(rewritten, "UPDATE t SET a=$1, b=$2 WHERE id=$3");
+        assert_eq!(item_count, 3);
     }
 
     // ── 字符串字面量 ──────────────────────────────────────
@@ -535,9 +540,9 @@ mod tests {
 
     #[test]
     fn test_bare_qmark_pipe_errors() {
-        let 错 = rewrite_to_pg_placeholders("WHERE 配置 ?| ARRAY['a']").unwrap_err();
-        assert!(错.contains("jsonb"), "{}", 错);
-        assert!(错.contains("??|"), "{}", 错);
+        let err_val = rewrite_to_pg_placeholders("WHERE 配置 ?| ARRAY['a']").unwrap_err();
+        assert!(err_val.contains("jsonb"), "{}", err_val);
+        assert!(err_val.contains("??|"), "{}", err_val);
     }
 
     #[test]
@@ -570,8 +575,8 @@ mod tests {
 
     #[test]
     fn test_mixed_dollar_and_qmark_errors() {
-        let 错 = rewrite_to_pg_placeholders("WHERE a = $1 AND b = ?").unwrap_err();
-        assert!(错.contains("混用"), "{}", 错);
+        let err_val = rewrite_to_pg_placeholders("WHERE a = $1 AND b = ?").unwrap_err();
+        assert!(err_val.contains("混用"), "{}", err_val);
     }
 
     #[test]
@@ -606,19 +611,19 @@ mod tests {
 
     #[test]
     fn test_combined_scenario() {
-        let 原 = "-- 取用户卡片 ?\n\
+        let orig = "-- 取用户卡片 ?\n\
                   SELECT c.\"标?题\", c.数据 @? '$.封面', 'it''s ? ok' AS 备注\n\
                   FROM 卡片 c /* 注释 /* 嵌套 ? */ 仍在注释 */\n\
                   WHERE c.用户id = ? AND c.配置 ?? 'vip' AND c.标签 = ANY(?)\n\
                   ORDER BY c.创建时间 DESC LIMIT ? OFFSET ?";
-        let 期望 = "-- 取用户卡片 ?\n\
+        let expected = "-- 取用户卡片 ?\n\
                     SELECT c.\"标?题\", c.数据 @? '$.封面', 'it''s ? ok' AS 备注\n\
                     FROM 卡片 c /* 注释 /* 嵌套 ? */ 仍在注释 */\n\
                     WHERE c.用户id = $1 AND c.配置 ? 'vip' AND c.标签 = ANY($2)\n\
                     ORDER BY c.创建时间 DESC LIMIT $3 OFFSET $4";
-        let (改写后, 个数) = rewrite_to_pg_placeholders_counted(原).unwrap();
-        assert_eq!(改写后, 期望);
-        assert_eq!(个数, 4);
+        let (rewritten, item_count) = rewrite_to_pg_placeholders_counted(orig).unwrap();
+        assert_eq!(rewritten, expected);
+        assert_eq!(item_count, 4);
     }
 
     #[test]
@@ -640,8 +645,8 @@ mod tests {
 
     #[test]
     fn test_more_than_nine_params() {
-        let 改写后 = rw(&"?,".repeat(12));
-        assert!(改写后.starts_with("$1,$2,"), "{}", 改写后);
-        assert!(改写后.contains("$10,$11,$12,"), "{}", 改写后);
+        let rewritten = rw(&"?,".repeat(12));
+        assert!(rewritten.starts_with("$1,$2,"), "{}", rewritten);
+        assert!(rewritten.contains("$10,$11,$12,"), "{}", rewritten);
     }
 }

@@ -98,7 +98,7 @@ fn write_failure(message: impl Into<String>, code: i32) -> JsonValue {
 fn write_result_json(result: Result<(usize, i64), DbError>) -> *mut c_char {
     let value = match result {
         Ok((rows, last_insert_id)) => write_success(rows, last_insert_id),
-        Err(错误) => write_failure(错误.消息, 错误.错误码),
+        Err(err) => write_failure(err.msg, err.err_code),
     };
     c_string(value.to_string())
 }
@@ -113,18 +113,18 @@ fn parse_params(params_json: &str) -> Result<Vec<ParamValue>, String> {
     values
         .iter()
         .map(|value| match value {
-            JsonValue::Null => Ok(ParamValue::空),
-            JsonValue::Bool(value) => Ok(ParamValue::布尔(*value)),
+            JsonValue::Null => Ok(ParamValue::Null),
+            JsonValue::Bool(value) => Ok(ParamValue::Bool(*value)),
             JsonValue::Number(value) => {
                 if let Some(integer) = value.as_i64() {
-                    Ok(ParamValue::整数(integer))
+                    Ok(ParamValue::Int(integer))
                 } else if let Some(float) = value.as_f64() {
-                    Ok(ParamValue::浮点(float))
+                    Ok(ParamValue::Float(float))
                 } else {
                     Err("参数数字超出支持范围".to_string())
                 }
             }
-            JsonValue::String(value) => Ok(ParamValue::文本(value.clone())),
+            JsonValue::String(value) => Ok(ParamValue::Text(value.clone())),
             JsonValue::Array(_) | JsonValue::Object(_) => {
                 Err("参数只支持空值、布尔、整数、浮点和文本".to_string())
             }
@@ -153,9 +153,9 @@ pub extern "C" fn qi_db_connect(path: *const c_char) -> i64 {
     };
 
     match ConnHandle::open(path.as_ref()) {
-        Ok(句柄) => {
+        Ok(handle) => {
             let id = next_id(&NEXT_CONNECTION_ID);
-            CONNECTIONS.lock().unwrap().insert(id, Arc::new(句柄));
+            CONNECTIONS.lock().unwrap().insert(id, Arc::new(handle));
             id
         }
         Err(_) => -1,
@@ -168,10 +168,10 @@ pub extern "C" fn qi_db_execute(conn_id: i64, sql: *const c_char) -> i64 {
     let Some(sql) = (unsafe { ffi_text(sql) }) else {
         return -1;
     };
-    let Some(句柄) = connection(conn_id) else {
+    let Some(handle) = connection(conn_id) else {
         return -1;
     };
-    句柄
+    handle
         .exec(sql.as_ref())
         .map(|rows| rows as i64)
         .unwrap_or(-1)
@@ -194,10 +194,10 @@ pub extern "C" fn qi_db_execute_params(
         Ok(params) => params,
         Err(error) => return c_string(write_failure(error, -1).to_string()),
     };
-    let Some(句柄) = connection(conn_id) else {
+    let Some(handle) = connection(conn_id) else {
         return c_string(write_failure("数据库连接无效", -1).to_string());
     };
-    write_result_json(句柄.exec_params(sql.as_ref(), &params))
+    write_result_json(handle.exec_params(sql.as_ref(), &params))
 }
 
 /// 查询 SQL（旧 API，保留兼容）
@@ -206,10 +206,10 @@ pub extern "C" fn qi_db_query(conn_id: i64, sql: *const c_char) -> *mut c_char {
     let Some(sql) = (unsafe { ffi_text(sql) }) else {
         return std::ptr::null_mut();
     };
-    let Some(句柄) = connection(conn_id) else {
+    let Some(handle) = connection(conn_id) else {
         return std::ptr::null_mut();
     };
-    句柄
+    handle
         .query(sql.as_ref())
         .map(c_string)
         .unwrap_or(std::ptr::null_mut())
@@ -231,10 +231,10 @@ pub extern "C" fn qi_db_query_params(
     let Ok(params) = parse_params(params_json.as_ref()) else {
         return std::ptr::null_mut();
     };
-    let Some(句柄) = connection(conn_id) else {
+    let Some(handle) = connection(conn_id) else {
         return std::ptr::null_mut();
     };
-    句柄
+    handle
         .query_params(sql.as_ref(), &params)
         .map(c_string)
         .unwrap_or(std::ptr::null_mut())
@@ -243,15 +243,15 @@ pub extern "C" fn qi_db_query_params(
 /// 关闭数据库连接；有活动事务时先回滚并令事务句柄失效。
 #[no_mangle]
 pub extern "C" fn qi_db_close(conn_id: i64) -> i64 {
-    let 句柄 = CONNECTIONS.lock().unwrap().remove(&conn_id);
-    let Some(句柄) = 句柄 else {
+    let handle = CONNECTIONS.lock().unwrap().remove(&conn_id);
+    let Some(handle) = handle else {
         return -1;
     };
-    let 已废事务 = 句柄.close();
-    if !已废事务.is_empty() {
-        let mut 事务表 = TRANSACTIONS.lock().unwrap();
-        for tx_id in 已废事务 {
-            事务表.remove(&tx_id);
+    let aborted_tx = handle.close();
+    if !aborted_tx.is_empty() {
+        let mut tx_map = TRANSACTIONS.lock().unwrap();
+        for tx_id in aborted_tx {
+            tx_map.remove(&tx_id);
         }
     }
     0
@@ -269,7 +269,7 @@ pub extern "C" fn qi_db_close(conn_id: i64) -> i64 {
 /// 调用方得自己把连接透传进每个迁移回调，那是把驱动层的缺陷推给业务。
 /// 事务表本来就是 tx_id → conn_id 的映射，顺着查一次即可。
 pub extern "C" fn qi_db_backend(handle: i64) -> *mut c_char {
-    let 句柄 = match connection(handle) {
+    let handle = match connection(handle) {
         Some(c) => c,
         // 不是连接句柄，再按事务句柄查它所属的连接
         None => match transaction(handle) {
@@ -277,7 +277,7 @@ pub extern "C" fn qi_db_backend(handle: i64) -> *mut c_char {
             None => return c_string(String::new()),
         },
     };
-    c_string(句柄.name())
+    c_string(handle.name())
 }
 
 /// 最后插入的自增主键。三家的取法不同（rowid / lastval() / LAST_INSERT_ID()），
@@ -289,19 +289,19 @@ pub extern "C" fn qi_db_backend(handle: i64) -> *mut c_char {
 /// 那是执行那条语句的连接上当场取的。
 #[no_mangle]
 pub extern "C" fn qi_db_last_insert_id(conn_id: i64) -> i64 {
-    let Some(句柄) = connection(conn_id) else {
+    let Some(handle) = connection(conn_id) else {
         return -1;
     };
-    句柄.last_insert_id()
+    handle.last_insert_id()
 }
 
 /// 开始连接级事务（旧 API，保留兼容）。
 #[no_mangle]
 pub extern "C" fn qi_db_begin_transaction(conn_id: i64) -> i64 {
-    let Some(句柄) = connection(conn_id) else {
+    let Some(handle) = connection(conn_id) else {
         return -1;
     };
-    if 句柄.begin_conn_tx().is_err() {
+    if handle.begin_conn_tx().is_err() {
         return -1;
     }
     0
@@ -310,10 +310,10 @@ pub extern "C" fn qi_db_begin_transaction(conn_id: i64) -> i64 {
 /// 提交连接级事务（旧 API，保留兼容）。
 #[no_mangle]
 pub extern "C" fn qi_db_commit(conn_id: i64) -> i64 {
-    let Some(句柄) = connection(conn_id) else {
+    let Some(handle) = connection(conn_id) else {
         return -1;
     };
-    if 句柄.end_conn_tx(TxAction::提交).is_err() {
+    if handle.end_conn_tx(TxAction::Commit).is_err() {
         return -1;
     }
     0
@@ -322,10 +322,10 @@ pub extern "C" fn qi_db_commit(conn_id: i64) -> i64 {
 /// 回滚连接级事务（旧 API，保留兼容）。
 #[no_mangle]
 pub extern "C" fn qi_db_rollback(conn_id: i64) -> i64 {
-    let Some(句柄) = connection(conn_id) else {
+    let Some(handle) = connection(conn_id) else {
         return -1;
     };
-    if 句柄.end_conn_tx(TxAction::回滚).is_err() {
+    if handle.end_conn_tx(TxAction::Rollback).is_err() {
         return -1;
     }
     0
@@ -334,12 +334,12 @@ pub extern "C" fn qi_db_rollback(conn_id: i64) -> i64 {
 /// 开启独占事务，返回正数事务句柄。
 #[no_mangle]
 pub extern "C" fn qi_db_transaction_open(conn_id: i64) -> i64 {
-    let Some(句柄) = connection(conn_id) else {
+    let Some(handle) = connection(conn_id) else {
         return -1;
     };
     // 事务号先分配再开事务：池后端要用它当独占连接的键。失败只是浪费一个号。
     let tx_id = next_id(&NEXT_TRANSACTION_ID);
-    if 句柄.begin_tx(tx_id).is_err() {
+    if handle.begin_tx(tx_id).is_err() {
         return -1;
     }
     TRANSACTIONS.lock().unwrap().insert(tx_id, conn_id);
@@ -363,10 +363,10 @@ pub extern "C" fn qi_db_transaction_execute_params(
         Ok(params) => params,
         Err(error) => return c_string(write_failure(error, -1).to_string()),
     };
-    let Some(句柄) = transaction(tx_id) else {
+    let Some(handle) = transaction(tx_id) else {
         return c_string(write_failure("事务句柄无效", -1).to_string());
     };
-    write_result_json(句柄.tx_exec_params(tx_id, sql.as_ref(), &params))
+    write_result_json(handle.tx_exec_params(tx_id, sql.as_ref(), &params))
 }
 
 /// 在独占事务中参数化查询。
@@ -385,20 +385,20 @@ pub extern "C" fn qi_db_transaction_query_params(
     let Ok(params) = parse_params(params_json.as_ref()) else {
         return std::ptr::null_mut();
     };
-    let Some(句柄) = transaction(tx_id) else {
+    let Some(handle) = transaction(tx_id) else {
         return std::ptr::null_mut();
     };
-    句柄
+    handle
         .tx_query_params(tx_id, sql.as_ref(), &params)
         .map(c_string)
         .unwrap_or(std::ptr::null_mut())
 }
 
-fn finish_transaction(tx_id: i64, 动作: TxAction) -> i32 {
-    let Some(句柄) = transaction(tx_id) else {
+fn finish_transaction(tx_id: i64, action: TxAction) -> i32 {
+    let Some(handle) = transaction(tx_id) else {
         return -1;
     };
-    if 句柄.end_tx(tx_id, 动作).is_err() {
+    if handle.end_tx(tx_id, action).is_err() {
         return -1;
     }
     TRANSACTIONS.lock().unwrap().remove(&tx_id);
@@ -407,12 +407,12 @@ fn finish_transaction(tx_id: i64, 动作: TxAction) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn qi_db_transaction_commit(tx_id: i64) -> i64 {
-    finish_transaction(tx_id, TxAction::提交) as i64
+    finish_transaction(tx_id, TxAction::Commit) as i64
 }
 
 #[no_mangle]
 pub extern "C" fn qi_db_transaction_rollback(tx_id: i64) -> i64 {
-    finish_transaction(tx_id, TxAction::回滚) as i64
+    finish_transaction(tx_id, TxAction::Rollback) as i64
 }
 
 /// 释放字符串
@@ -546,10 +546,10 @@ mod tests {
         assert_eq!(unsafe { take_string(qi_db_backend(conn_id)) }, "sqlite");
         qi_db_close(conn_id);
 
-        let 临时 = std::env::temp_dir().join("qi_db_scheme_测试.db");
-        let _ = std::fs::remove_file(&临时);
-        let 连接串 = format!("sqlite://{}", 临时.display());
-        let conn_id = qi_db_connect(text(&连接串).as_ptr());
+        let tmp = std::env::temp_dir().join("qi_db_scheme_测试.db");
+        let _ = std::fs::remove_file(&tmp);
+        let conn_str = format!("sqlite://{}", tmp.display());
+        let conn_id = qi_db_connect(text(&conn_str).as_ptr());
         assert!(conn_id > 0);
         assert_eq!(unsafe { take_string(qi_db_backend(conn_id)) }, "sqlite");
         assert_eq!(
@@ -557,8 +557,8 @@ mod tests {
             0
         );
         qi_db_close(conn_id);
-        assert!(临时.exists(), "sqlite:// 前缀应当去掉后当成文件路径");
-        let _ = std::fs::remove_file(&临时);
+        assert!(tmp.exists(), "sqlite:// 前缀应当去掉后当成文件路径");
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
@@ -574,14 +574,14 @@ mod tests {
             conn_id,
             text("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").as_ptr(),
         );
-        for 期望 in 1..=3 {
-            let 写 = qi_db_execute_params(
+        for expected in 1..=3 {
+            let writer = qi_db_execute_params(
                 conn_id,
                 text("INSERT INTO t (v) VALUES (?)").as_ptr(),
                 text(r#"["x"]"#).as_ptr(),
             );
-            let _ = unsafe { take_string(写) };
-            assert_eq!(qi_db_last_insert_id(conn_id), 期望);
+            let _ = unsafe { take_string(writer) };
+            assert_eq!(qi_db_last_insert_id(conn_id), expected);
         }
         qi_db_close(conn_id);
     }
@@ -591,10 +591,10 @@ mod tests {
     fn test_unknown_scheme_not_file_path() {
         // db-postgres / db-mysql 默认开着，这里连的是不存在的地址，必然失败；
         // 关键是它没有在当前目录建出一个名叫 "postgres://…" 的 SQLite 文件。
-        let 连接串 = "postgres://qi:qi@127.0.0.1:1/不存在的库";
-        let conn_id = qi_db_connect(text(连接串).as_ptr());
+        let conn_str = "postgres://qi:qi@127.0.0.1:1/不存在的库";
+        let conn_id = qi_db_connect(text(conn_str).as_ptr());
         assert_eq!(conn_id, -1);
-        assert!(!std::path::Path::new(连接串).exists());
+        assert!(!std::path::Path::new(conn_str).exists());
     }
 
     /// 池参数必须在发给驱动**之前**摘掉：postgres / mysql 两个 crate 见到不认识的
@@ -602,25 +602,28 @@ mod tests {
     #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
     #[test]
     fn test_pool_params_stripped_cleanly() {
-        let (干净, 配置) = strip_pool_params(
+        let (clean, config) = strip_pool_params(
             "postgres://qi:pw@h/db?pool_max=3&sslmode=disable&pool_timeout_ms=1200",
         );
-        assert_eq!(干净, "postgres://qi:pw@h/db?sslmode=disable");
-        assert_eq!(配置.最大连接数, 3);
-        assert_eq!(配置.获取超时, std::time::Duration::from_millis(1200));
+        assert_eq!(clean, "postgres://qi:pw@h/db?sslmode=disable");
+        assert_eq!(config.max_conns, 3);
+        assert_eq!(
+            config.acquire_timeout,
+            std::time::Duration::from_millis(1200)
+        );
 
         // 只有池参数时，问号也要一起去掉 —— 留个空查询串照样会让驱动犯难
-        let (干净, _) = strip_pool_params("mysql://qi:pw@h/db?pool_max=2");
-        assert_eq!(干净, "mysql://qi:pw@h/db");
+        let (clean, _) = strip_pool_params("mysql://qi:pw@h/db?pool_max=2");
+        assert_eq!(clean, "mysql://qi:pw@h/db");
 
         // 没有查询串就原样透传（12+ 个应用的连接串长这样）
-        let (干净, 配置) = strip_pool_params("postgres://qi:pw@h/db");
-        assert_eq!(干净, "postgres://qi:pw@h/db");
-        assert_eq!(配置.最大连接数, 8);
+        let (clean, config) = strip_pool_params("postgres://qi:pw@h/db");
+        assert_eq!(clean, "postgres://qi:pw@h/db");
+        assert_eq!(config.max_conns, 8);
 
         // 写坏的池参数退回默认值：不该因为多打了个字母就整个应用连不上库
-        let (_, 配置) = strip_pool_params("postgres://h/db?pool_max=八条");
-        assert_eq!(配置.最大连接数, 8);
+        let (_, config) = strip_pool_params("postgres://h/db?pool_max=八条");
+        assert_eq!(config.max_conns, 8);
     }
 
     /// 只有网络后端进池。裸路径 / sqlite:// 必须留在单连接那条路上。

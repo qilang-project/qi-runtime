@@ -241,14 +241,14 @@ pub extern "C" fn qi_json_set_array(obj_id: i64, key: *const c_char, array_id: i
 pub extern "C" fn qi_json_get_string(obj_id: i64, key: *const c_char) -> *mut c_char {
     // 缺键/无效句柄/非字符串一律返回**空 RC 串**（不是 null）：字符串在 Qi 里永不该为
     // null，返 null 会让下游拼接/打印静默崩坏（询问 遇非法 JSON 就踩过）。空串是安全哨兵。
-    let 空 = || crate::stdlib::qi_str::rc_cstr_from_str("");
+    let empty = || crate::stdlib::qi_str::rc_cstr_from_str("");
     if obj_id <= 0 || key.is_null() {
-        return 空();
+        return empty();
     }
     let key_str = unsafe {
         match CStr::from_ptr(key).to_str() {
             Ok(s) => s,
-            Err(_) => return 空(),
+            Err(_) => return empty(),
         }
     };
     let storage = JSON_VALUES.lock().unwrap();
@@ -259,7 +259,7 @@ pub extern "C" fn qi_json_get_string(obj_id: i64, key: *const c_char) -> *mut c_
             }
         }
     }
-    空()
+    empty()
 }
 
 /// 获取整数字段
@@ -582,9 +582,9 @@ pub extern "C" fn qi_json_array_push_object(array_id: i64, obj_id: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn qi_json_array_get_string(array_id: i64, index: i64) -> *mut c_char {
     // 越界/无效/非字符串 → 空 RC 串（不是 null，防下游拼接/打印崩坏）。
-    let 空 = || crate::stdlib::qi_str::rc_cstr_from_str("");
+    let empty = || crate::stdlib::qi_str::rc_cstr_from_str("");
     if array_id <= 0 || index < 0 {
-        return 空();
+        return empty();
     }
     let storage = JSON_VALUES.lock().unwrap();
     if let Some(ref map) = *storage {
@@ -594,7 +594,7 @@ pub extern "C" fn qi_json_array_get_string(array_id: i64, index: i64) -> *mut c_
             }
         }
     }
-    空()
+    empty()
 }
 
 /// 从数组获取整数
@@ -876,29 +876,29 @@ pub extern "C" fn qi_json_from_pairs(pairs: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 文本 = CStr::from_ptr(pairs).to_string_lossy().to_string();
-        let mut 对象 = Map::new();
+        let text = CStr::from_ptr(pairs).to_string_lossy().to_string();
+        let mut obj = Map::new();
 
-        for 项 in 文本.split(|c| c == ';' || c == '\n') {
-            let 清理项 = 项.trim();
-            if 清理项.is_empty() {
+        for item in text.split(|c| c == ';' || c == '\n') {
+            let cleanup_items = item.trim();
+            if cleanup_items.is_empty() {
                 continue;
             }
 
-            if let Some((键, 值)) = 清理项.split_once('=') {
-                let 键 = 键.trim();
-                let 值 = 值.trim();
-                if !键.is_empty() {
-                    对象.insert(键.to_string(), Value::String(值.to_string()));
+            if let Some((key, val)) = cleanup_items.split_once('=') {
+                let key = key.trim();
+                let val = val.trim();
+                if !key.is_empty() {
+                    obj.insert(key.to_string(), Value::String(val.to_string()));
                 }
             }
         }
 
-        if 对象.is_empty() {
-            对象.insert("结果".to_string(), Value::String(文本));
+        if obj.is_empty() {
+            obj.insert("结果".to_string(), Value::String(text));
         }
 
-        crate::stdlib::qi_str::rc_cstr_from_string(Value::Object(对象).to_string())
+        crate::stdlib::qi_str::rc_cstr_from_string(Value::Object(obj).to_string())
     }
 }
 
@@ -910,10 +910,10 @@ pub extern "C" fn qi_json_from_text(text: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 文本 = CStr::from_ptr(text).to_string_lossy().to_string();
-        let mut 对象 = Map::new();
-        对象.insert("结果".to_string(), Value::String(文本));
-        crate::stdlib::qi_str::rc_cstr_from_string(Value::Object(对象).to_string())
+        let text = CStr::from_ptr(text).to_string_lossy().to_string();
+        let mut obj = Map::new();
+        obj.insert("结果".to_string(), Value::String(text));
+        crate::stdlib::qi_str::rc_cstr_from_string(Value::Object(obj).to_string())
     }
 }
 
@@ -1098,12 +1098,12 @@ pub extern "C" fn qi_json_alloc_obj_array(n: i64) -> *mut std::os::raw::c_void {
     p as *mut std::os::raw::c_void
 }
 
-fn new_qi_array(槽: &[i64]) -> *mut std::os::raw::c_void {
-    let n = 槽.len();
+fn new_qi_array(slot: &[i64]) -> *mut std::os::raw::c_void {
+    let n = slot.len();
     let p = super::rc_obj::qi_obj_alloc(((n + 1) * 8) as i64);
     unsafe {
         *(p as *mut i64) = n as i64;
-        std::ptr::copy_nonoverlapping(槽.as_ptr(), (p as *mut i64).add(1), n);
+        std::ptr::copy_nonoverlapping(slot.as_ptr(), (p as *mut i64).add(1), n);
     }
     p as *mut std::os::raw::c_void
 }
@@ -1123,14 +1123,14 @@ fn new_qi_array(槽: &[i64]) -> *mut std::os::raw::c_void {
 #[no_mangle]
 pub extern "C" fn qi_json_get_display(obj_id: i64, key: *const c_char) -> *mut c_char {
     // 跟 获取字符串 同一个哨兵：字符串在 Qi 里永不该为 null
-    let 空 = || crate::stdlib::qi_str::rc_cstr_from_str("");
+    let empty = || crate::stdlib::qi_str::rc_cstr_from_str("");
     if obj_id <= 0 || key.is_null() {
-        return 空();
+        return empty();
     }
     let key_str = unsafe {
         match CStr::from_ptr(key).to_str() {
             Ok(s) => s,
-            Err(_) => return 空(),
+            Err(_) => return empty(),
         }
     };
     let storage = JSON_VALUES.lock().unwrap();
@@ -1141,13 +1141,13 @@ pub extern "C" fn qi_json_get_display(obj_id: i64, key: *const c_char) -> *mut c
                     Value::Null => String::new(),
                     Value::String(s) => s.clone(),
                     Value::Bool(b) => (if *b { "真" } else { "假" }).to_string(),
-                    其它 => 其它.to_string(),
+                    other_item => other_item.to_string(),
                 };
                 return crate::stdlib::qi_str::rc_cstr_from_str(&s);
             }
         }
     }
-    空()
+    empty()
 }
 
 /// 对象的键列表 → Qi 字符串数组。
@@ -1157,7 +1157,7 @@ pub extern "C" fn qi_json_get_display(obj_id: i64, key: *const c_char) -> *mut c
 /// 于是框架自己塞进载荷的保留键也会跟着变成业务数据。
 #[no_mangle]
 pub extern "C" fn qi_json_object_keys(obj_id: i64) -> *mut std::os::raw::c_void {
-    let 键: Vec<String> = {
+    let key: Vec<String> = {
         let storage = JSON_VALUES.lock().unwrap();
         match *storage {
             Some(ref map) => match map.get(&(obj_id as u64)) {
@@ -1167,11 +1167,11 @@ pub extern "C" fn qi_json_object_keys(obj_id: i64) -> *mut std::os::raw::c_void 
             None => Vec::new(),
         }
     };
-    let 槽: Vec<i64> = 键
+    let slot: Vec<i64> = key
         .iter()
         .map(|k| crate::stdlib::qi_str::rc_cstr_from_str(k) as i64)
         .collect();
-    new_qi_array(&槽)
+    new_qi_array(&slot)
 }
 
 fn get_field_array(obj_id: i64, key: *const c_char) -> Option<Vec<Value>> {
@@ -1197,7 +1197,7 @@ pub extern "C" fn qi_json_field_str_array(
     key: *const c_char,
 ) -> *mut std::os::raw::c_void {
     let a = get_field_array(obj_id, key).unwrap_or_default();
-    let 槽: Vec<i64> = a
+    let slot: Vec<i64> = a
         .iter()
         .map(|v| {
             let s = match v {
@@ -1207,7 +1207,7 @@ pub extern "C" fn qi_json_field_str_array(
             crate::stdlib::qi_str::rc_cstr_from_str(&s) as i64
         })
         .collect();
-    new_qi_array(&槽)
+    new_qi_array(&slot)
 }
 
 /// 对象字段(JSON 数组) → Qi 整数数组。非整数元素按 0。
@@ -1217,8 +1217,8 @@ pub extern "C" fn qi_json_field_int_array(
     key: *const c_char,
 ) -> *mut std::os::raw::c_void {
     let a = get_field_array(obj_id, key).unwrap_or_default();
-    let 槽: Vec<i64> = a.iter().map(|v| v.as_i64().unwrap_or(0)).collect();
-    new_qi_array(&槽)
+    let slot: Vec<i64> = a.iter().map(|v| v.as_i64().unwrap_or(0)).collect();
+    new_qi_array(&slot)
 }
 
 /// 对象字段(JSON 数组) → Qi 浮点数组。非数字元素按 0.0。
@@ -1228,9 +1228,9 @@ pub extern "C" fn qi_json_field_float_array(
     key: *const c_char,
 ) -> *mut std::os::raw::c_void {
     let a = get_field_array(obj_id, key).unwrap_or_default();
-    let 槽: Vec<i64> = a
+    let slot: Vec<i64> = a
         .iter()
         .map(|v| v.as_f64().unwrap_or(0.0).to_bits() as i64)
         .collect();
-    new_qi_array(&槽)
+    new_qi_array(&slot)
 }

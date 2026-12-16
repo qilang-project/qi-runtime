@@ -504,11 +504,11 @@ impl MathModule {
     }
 
     /// 万/亿/兆：段序号 0 是「个位段」，没有单位；超出表长也返回空
-    fn test_large_units(&self, 段序号: usize) -> String {
-        if 段序号 == 0 {
+    fn test_large_units(&self, segment_idx: usize) -> String {
+        if segment_idx == 0 {
             return String::new();
         }
-        match self.chinese_large_units.get(段序号 - 1) {
+        match self.chinese_large_units.get(segment_idx - 1) {
             Some(c) => c.to_string(),
             None => String::new(),
         }
@@ -532,11 +532,11 @@ impl MathModule {
                     need_zero = false;
                 }
                 // i == 0 是个位，没有单位；往上依次是 十/百/千
-                let 单位: String = match i {
+                let unit: String = match i {
                     0 => String::new(),
                     _ => self.chinese_units[i - 1].to_string(),
                 };
-                result = format!("{}{}{}", self.chinese_digits[digit as usize], 单位, result);
+                result = format!("{}{}{}", self.chinese_digits[digit as usize], unit, result);
             } else if !result.is_empty() {
                 need_zero = true;
             }

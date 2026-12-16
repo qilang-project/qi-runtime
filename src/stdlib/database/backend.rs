@@ -11,11 +11,11 @@
 /// 各后端在自己的边界上转成驱动原生类型，复杂类型一律由驱动降级。
 #[derive(Debug, Clone)]
 enum ParamValue {
-    空,
-    布尔(bool),
-    整数(i64),
-    浮点(f64),
-    文本(String),
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
 }
 
 /// 统一错误。
@@ -28,32 +28,32 @@ enum ParamValue {
 /// 要求 `error::Error + 'static`，不实现就得在池那层再套一层错误类型。
 #[derive(Debug)]
 struct DbError {
-    消息: String,
-    错误码: i32,
+    msg: String,
+    err_code: i32,
 }
 
 impl std::fmt::Display for DbError {
-    fn fmt(&self, 输出: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(输出, "{}", self.消息)
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(output, "{}", self.msg)
     }
 }
 
 impl std::error::Error for DbError {}
 
 impl DbError {
-    fn new(消息: impl Into<String>) -> Self {
+    fn new(msg: impl Into<String>) -> Self {
         Self {
-            消息: 消息.into(),
-            错误码: -1,
+            msg: msg.into(),
+            err_code: -1,
         }
     }
 }
 
 impl From<SqlError> for DbError {
-    fn from(错误: SqlError) -> Self {
+    fn from(err: SqlError) -> Self {
         Self {
-            错误码: sqlite_error_code(&错误),
-            消息: 错误.to_string(),
+            err_code: sqlite_error_code(&err),
+            msg: err.to_string(),
         }
     }
 }
@@ -62,10 +62,10 @@ impl From<SqlError> for DbError {
 /// MySQL 要 `START TRANSACTION`），所以层间传枚举而不是裸 SQL 串。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TxAction {
-    开始,
-    独占开始,
-    提交,
-    回滚,
+    Begin,
+    BeginExclusive,
+    Commit,
+    Rollback,
 }
 
 /// 三个后端。SQLite 这一支的每一次调用都与改造前逐字节一致。
@@ -86,30 +86,30 @@ impl DbBackend {
     ///
     /// **无 scheme 的裸串原样交给 SQLite** —— 现有 12+ 个应用写的都是
     /// `绘本.db` / `:memory:` 这种路径，这条分支不能有任何额外解析。
-    fn open(连接串: &str) -> Result<DbBackend, DbError> {
-        let 小写 = 连接串.to_ascii_lowercase();
+    fn open(conn_str: &str) -> Result<DbBackend, DbError> {
+        let lower = conn_str.to_ascii_lowercase();
 
-        if 小写.starts_with("postgres://") || 小写.starts_with("postgresql://") {
+        if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
             #[cfg(feature = "db-postgres")]
-            return PgConn::open(连接串).map(|连接| DbBackend::PG(Box::new(连接)));
+            return PgConn::open(conn_str).map(|conn| DbBackend::PG(Box::new(conn)));
             #[cfg(not(feature = "db-postgres"))]
             return Err(DbError::new(
                 "本运行时未编入 PostgreSQL 后端（db-postgres）",
             ));
         }
 
-        if 小写.starts_with("mysql://") {
+        if lower.starts_with("mysql://") {
             #[cfg(feature = "db-mysql")]
-            return MysqlConn::open(连接串).map(|连接| DbBackend::MySQL(Box::new(连接)));
+            return MysqlConn::open(conn_str).map(|conn| DbBackend::MySQL(Box::new(conn)));
             #[cfg(not(feature = "db-mysql"))]
             return Err(DbError::new("本运行时未编入 MySQL 后端（db-mysql）"));
         }
 
         // sqlite:// 是显式写法；sqlite:///绝对/路径 去掉前缀后正好剩下 /绝对/路径。
-        let 路径 = 连接串
+        let path = conn_str
             .get("sqlite://".len()..)
-            .filter(|_| 小写.starts_with("sqlite://"));
-        Ok(DbBackend::SQLite(Connection::open(路径.unwrap_or(连接串))?))
+            .filter(|_| lower.starts_with("sqlite://"));
+        Ok(DbBackend::SQLite(Connection::open(path.unwrap_or(conn_str))?))
     }
 
     /// 后端名，给 `数据库.后端()` 用，也是上层挑 DDL 方言的依据。
@@ -126,56 +126,56 @@ impl DbBackend {
     /// 无参执行，返回影响行数。
     fn exec(&mut self, sql: &str) -> Result<usize, DbError> {
         match self {
-            DbBackend::SQLite(连接) => Ok(连接.execute(sql, [])?),
+            DbBackend::SQLite(conn) => Ok(conn.execute(sql, [])?),
             #[cfg(feature = "db-postgres")]
-            DbBackend::PG(连接) => 连接.exec(sql),
+            DbBackend::PG(conn) => conn.exec(sql),
             #[cfg(feature = "db-mysql")]
-            DbBackend::MySQL(连接) => 连接.exec(sql),
+            DbBackend::MySQL(conn) => conn.exec(sql),
         }
     }
 
     /// 参数化执行，返回（影响行数，最后插入 id）。
-    fn exec_params(&mut self, sql: &str, 参数: &[ParamValue]) -> Result<(usize, i64), DbError> {
+    fn exec_params(&mut self, sql: &str, params: &[ParamValue]) -> Result<(usize, i64), DbError> {
         match self {
-            DbBackend::SQLite(连接) => {
-                let 值 = to_sqlite_param(参数);
-                let 行数 = 连接.execute(sql, params_from_iter(值.iter()))?;
-                Ok((行数, 连接.last_insert_rowid()))
+            DbBackend::SQLite(conn) => {
+                let val = to_sqlite_param(params);
+                let row_count = conn.execute(sql, params_from_iter(val.iter()))?;
+                Ok((row_count, conn.last_insert_rowid()))
             }
             #[cfg(feature = "db-postgres")]
-            DbBackend::PG(连接) => 连接.exec_params(sql, 参数),
+            DbBackend::PG(conn) => conn.exec_params(sql, params),
             #[cfg(feature = "db-mysql")]
-            DbBackend::MySQL(连接) => 连接.exec_params(sql, 参数),
+            DbBackend::MySQL(conn) => conn.exec_params(sql, params),
         }
     }
 
     /// 参数化查询，返回 JSON 行数组的字符串。
-    fn query(&mut self, sql: &str, 参数: &[ParamValue]) -> Result<String, DbError> {
+    fn query(&mut self, sql: &str, params: &[ParamValue]) -> Result<String, DbError> {
         match self {
-            DbBackend::SQLite(连接) => Ok(query_json(连接, sql, &to_sqlite_param(参数))?),
+            DbBackend::SQLite(conn) => Ok(query_json(conn, sql, &to_sqlite_param(params))?),
             #[cfg(feature = "db-postgres")]
-            DbBackend::PG(连接) => 连接.query(sql, 参数),
+            DbBackend::PG(conn) => conn.query(sql, params),
             #[cfg(feature = "db-mysql")]
-            DbBackend::MySQL(连接) => 连接.query(sql, 参数),
+            DbBackend::MySQL(conn) => conn.query(sql, params),
         }
     }
 
-    fn run_tx(&mut self, 动作: TxAction) -> Result<(), DbError> {
+    fn run_tx(&mut self, action: TxAction) -> Result<(), DbError> {
         match self {
-            DbBackend::SQLite(连接) => {
-                let sql = match 动作 {
-                    TxAction::开始 => "BEGIN TRANSACTION",
-                    TxAction::独占开始 => "BEGIN IMMEDIATE",
-                    TxAction::提交 => "COMMIT",
-                    TxAction::回滚 => "ROLLBACK",
+            DbBackend::SQLite(conn) => {
+                let sql = match action {
+                    TxAction::Begin => "BEGIN TRANSACTION",
+                    TxAction::BeginExclusive => "BEGIN IMMEDIATE",
+                    TxAction::Commit => "COMMIT",
+                    TxAction::Rollback => "ROLLBACK",
                 };
-                连接.execute(sql, [])?;
+                conn.execute(sql, [])?;
                 Ok(())
             }
             #[cfg(feature = "db-postgres")]
-            DbBackend::PG(连接) => 连接.run_tx(动作),
+            DbBackend::PG(conn) => conn.run_tx(action),
             #[cfg(feature = "db-mysql")]
-            DbBackend::MySQL(连接) => 连接.run_tx(动作),
+            DbBackend::MySQL(conn) => conn.run_tx(action),
         }
     }
 
@@ -187,11 +187,11 @@ impl DbBackend {
     fn ping(&mut self) -> Result<(), DbError> {
         match self {
             // SQLite 不进池（见 database/句柄.rs），这条分支只是让 match 完整。
-            DbBackend::SQLite(连接) => Ok(连接.execute_batch("SELECT 1")?),
+            DbBackend::SQLite(conn) => Ok(conn.execute_batch("SELECT 1")?),
             #[cfg(feature = "db-postgres")]
-            DbBackend::PG(连接) => 连接.ping(),
+            DbBackend::PG(conn) => conn.ping(),
             #[cfg(feature = "db-mysql")]
-            DbBackend::MySQL(连接) => 连接.ping(),
+            DbBackend::MySQL(conn) => conn.ping(),
         }
     }
 
@@ -201,7 +201,7 @@ impl DbBackend {
         match self {
             DbBackend::SQLite(_) => false,
             #[cfg(feature = "db-postgres")]
-            DbBackend::PG(连接) => 连接.is_broken(),
+            DbBackend::PG(conn) => conn.is_broken(),
             // mysql crate 没有「连接是否已关闭」的只读查询；漏判的那条僵尸连接
             // 会在下次借出时被 探活 拦下，代价只是一次重建。
             #[cfg(feature = "db-mysql")]
@@ -213,25 +213,25 @@ impl DbBackend {
     /// MySQL 读 `LAST_INSERT_ID()`。
     fn last_insert_id(&mut self) -> i64 {
         match self {
-            DbBackend::SQLite(连接) => 连接.last_insert_rowid(),
+            DbBackend::SQLite(conn) => conn.last_insert_rowid(),
             #[cfg(feature = "db-postgres")]
-            DbBackend::PG(连接) => 连接.last_insert_id(),
+            DbBackend::PG(conn) => conn.last_insert_id(),
             #[cfg(feature = "db-mysql")]
-            DbBackend::MySQL(连接) => 连接.last_insert_id(),
+            DbBackend::MySQL(conn) => conn.last_insert_id(),
         }
     }
 }
 
 /// 窄腰参数 → rusqlite 值。布尔按老规矩降成 0/1 整数（SQLite 没有布尔类型）。
-fn to_sqlite_param(参数: &[ParamValue]) -> Vec<SqlValue> {
-    参数
+fn to_sqlite_param(params: &[ParamValue]) -> Vec<SqlValue> {
+    params
         .iter()
-        .map(|值| match 值 {
-            ParamValue::空 => SqlValue::Null,
-            ParamValue::布尔(值) => SqlValue::Integer(i64::from(*值)),
-            ParamValue::整数(值) => SqlValue::Integer(*值),
-            ParamValue::浮点(值) => SqlValue::Real(*值),
-            ParamValue::文本(值) => SqlValue::Text(值.clone()),
+        .map(|val| match val {
+            ParamValue::Null => SqlValue::Null,
+            ParamValue::Bool(val) => SqlValue::Integer(i64::from(*val)),
+            ParamValue::Int(val) => SqlValue::Integer(*val),
+            ParamValue::Float(val) => SqlValue::Real(*val),
+            ParamValue::Text(val) => SqlValue::Text(val.clone()),
         })
         .collect()
 }

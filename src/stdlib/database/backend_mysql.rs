@@ -13,163 +13,163 @@ use mysql::{Conn, Opts, Params, Row as MySQLRow, Value as MySQLValue};
 /// 而 SQLite 的 `last_insert_rowid()` 和 PG 的 `lastval()` 都是会话内持续有效的。
 /// 三个后端语义要一致，所以只在拿到非 0 时更新。
 struct MysqlConn {
-    连接: Conn,
-    最后插入: i64,
+    conn: Conn,
+    last_insert: i64,
 }
 
-fn to_mysql_err(错误: mysql::Error) -> DbError {
-    DbError::new(错误.to_string())
+fn to_mysql_err(err: mysql::Error) -> DbError {
+    DbError::new(err.to_string())
 }
 
 impl MysqlConn {
-    fn open(连接串: &str) -> Result<MysqlConn, DbError> {
-        let 选项 = Opts::from_url(连接串).map_err(|错误| DbError::new(错误.to_string()))?;
+    fn open(conn_str: &str) -> Result<MysqlConn, DbError> {
+        let option_val = Opts::from_url(conn_str).map_err(|err| DbError::new(err.to_string()))?;
         Ok(MysqlConn {
-            连接: Conn::new(选项).map_err(to_mysql_err)?,
-            最后插入: 0,
+            conn: Conn::new(option_val).map_err(to_mysql_err)?,
+            last_insert: 0,
         })
     }
 
     fn exec(&mut self, sql: &str) -> Result<usize, DbError> {
         // 文本协议：DDL 和多语句都能过，返回值只要影响行数。
-        self.连接.query_drop(sql).map_err(to_mysql_err)?;
+        self.conn.query_drop(sql).map_err(to_mysql_err)?;
         self.record_last_insert_id();
-        Ok(self.连接.affected_rows() as usize)
+        Ok(self.conn.affected_rows() as usize)
     }
 
-    fn exec_params(&mut self, sql: &str, 参数: &[ParamValue]) -> Result<(usize, i64), DbError> {
-        self.连接
-            .exec_drop(sql, to_mysql_param(参数))
+    fn exec_params(&mut self, sql: &str, params: &[ParamValue]) -> Result<(usize, i64), DbError> {
+        self.conn
+            .exec_drop(sql, to_mysql_param(params))
             .map_err(to_mysql_err)?;
-        let 行数 = self.连接.affected_rows() as usize;
+        let row_count = self.conn.affected_rows() as usize;
         self.record_last_insert_id();
-        Ok((行数, self.最后插入))
+        Ok((row_count, self.last_insert))
     }
 
     fn record_last_insert_id(&mut self) {
-        let 新值 = self.连接.last_insert_id() as i64;
-        if 新值 != 0 {
-            self.最后插入 = 新值;
+        let new_val = self.conn.last_insert_id() as i64;
+        if new_val != 0 {
+            self.last_insert = new_val;
         }
     }
 
-    fn query(&mut self, sql: &str, 参数: &[ParamValue]) -> Result<String, DbError> {
+    fn query(&mut self, sql: &str, params: &[ParamValue]) -> Result<String, DbError> {
         // 一律走预处理（二进制协议）：文本协议把整数也当字节串返回，
         // JSON 里就会变成 "3" 而不是 3，跟 SQLite/PG 的结果对不上。
-        let 行集: Vec<MySQLRow> = self
-            .连接
-            .exec(sql, to_mysql_param(参数))
+        let rows: Vec<MySQLRow> = self
+            .conn
+            .exec(sql, to_mysql_param(params))
             .map_err(to_mysql_err)?;
-        let 结果: Vec<JsonValue> = 行集.iter().map(mysql_row_to_json).collect();
-        Ok(JsonValue::Array(结果).to_string())
+        let result: Vec<JsonValue> = rows.iter().map(mysql_row_to_json).collect();
+        Ok(JsonValue::Array(result).to_string())
     }
 
-    fn run_tx(&mut self, 动作: TxAction) -> Result<(), DbError> {
-        let sql = match 动作 {
-            TxAction::开始 | TxAction::独占开始 => "START TRANSACTION",
-            TxAction::提交 => "COMMIT",
-            TxAction::回滚 => "ROLLBACK",
+    fn run_tx(&mut self, action: TxAction) -> Result<(), DbError> {
+        let sql = match action {
+            TxAction::Begin | TxAction::BeginExclusive => "START TRANSACTION",
+            TxAction::Commit => "COMMIT",
+            TxAction::Rollback => "ROLLBACK",
         };
-        self.连接.query_drop(sql).map_err(to_mysql_err)
+        self.conn.query_drop(sql).map_err(to_mysql_err)
     }
 
     fn last_insert_id(&mut self) -> i64 {
-        self.最后插入
+        self.last_insert
     }
 
     /// COM_PING 是最便宜的往返（不解析 SQL、不走查询路径），服务端重启后
     /// 这里会立刻报错，连接池据此丢弃僵尸连接。
     fn ping(&mut self) -> Result<(), DbError> {
-        self.连接.ping().map_err(to_mysql_err)
+        self.conn.ping().map_err(to_mysql_err)
     }
 }
 
-fn to_mysql_param(参数: &[ParamValue]) -> Params {
-    if 参数.is_empty() {
+fn to_mysql_param(params: &[ParamValue]) -> Params {
+    if params.is_empty() {
         return Params::Empty;
     }
     Params::Positional(
-        参数
+        params
             .iter()
-            .map(|值| match 值 {
-                ParamValue::空 => MySQLValue::NULL,
+            .map(|val| match val {
+                ParamValue::Null => MySQLValue::NULL,
                 // MySQL 没有真正的布尔，TINYINT(1) 就是 0/1，与 SQLite 一致。
-                ParamValue::布尔(值) => MySQLValue::Int(i64::from(*值)),
-                ParamValue::整数(值) => MySQLValue::Int(*值),
-                ParamValue::浮点(值) => MySQLValue::Double(*值),
-                ParamValue::文本(值) => MySQLValue::Bytes(值.as_bytes().to_vec()),
+                ParamValue::Bool(val) => MySQLValue::Int(i64::from(*val)),
+                ParamValue::Int(val) => MySQLValue::Int(*val),
+                ParamValue::Float(val) => MySQLValue::Double(*val),
+                ParamValue::Text(val) => MySQLValue::Bytes(val.as_bytes().to_vec()),
             })
             .collect(),
     )
 }
 
-fn mysql_row_to_json(行: &MySQLRow) -> JsonValue {
-    let mut 对象 = serde_json::Map::new();
-    let 列表: Vec<(String, ColumnType)> = 行
+fn mysql_row_to_json(row: &MySQLRow) -> JsonValue {
+    let mut obj = serde_json::Map::new();
+    let list: Vec<(String, ColumnType)> = row
         .columns_ref()
         .iter()
-        .map(|列| (列.name_str().to_string(), 列.column_type()))
+        .map(|col| (col.name_str().to_string(), col.column_type()))
         .collect();
-    for (序号, (列名, 列类型)) in 列表.iter().enumerate() {
-        let 值 = 行
-            .as_ref(序号)
-            .map_or(JsonValue::Null, |值| decode_mysql_val(*列类型, 值));
-        对象.insert(列名.clone(), 值);
+    for (seq, (col_name, col_type)) in list.iter().enumerate() {
+        let val = row
+            .as_ref(seq)
+            .map_or(JsonValue::Null, |val| decode_mysql_val(*col_type, val));
+        obj.insert(col_name.clone(), val);
     }
-    JsonValue::Object(对象)
+    JsonValue::Object(obj)
 }
 
-fn decode_mysql_val(列类型: ColumnType, 值: &MySQLValue) -> JsonValue {
-    match 值 {
+fn decode_mysql_val(col_type: ColumnType, val: &MySQLValue) -> JsonValue {
+    match val {
         MySQLValue::NULL => JsonValue::Null,
-        MySQLValue::Int(值) => json!(值),
-        MySQLValue::UInt(值) => json!(值),
-        MySQLValue::Float(值) => json!(f64::from(*值)),
-        MySQLValue::Double(值) => json!(值),
+        MySQLValue::Int(val) => json!(val),
+        MySQLValue::UInt(val) => json!(val),
+        MySQLValue::Float(val) => json!(f64::from(*val)),
+        MySQLValue::Double(val) => json!(val),
         // 年月日时分秒微秒 → 有时分秒才带出来，纯 DATE 列不该拖个 00:00:00 尾巴。
-        MySQLValue::Date(年, 月, 日, 时, 分, 秒, 微秒) => {
-            if *时 == 0
-                && *分 == 0
-                && *秒 == 0
-                && *微秒 == 0
-                && 列类型 == ColumnType::MYSQL_TYPE_DATE
+        MySQLValue::Date(year, month, day_num, hour, minute, second, micros) => {
+            if *hour == 0
+                && *minute == 0
+                && *second == 0
+                && *micros == 0
+                && col_type == ColumnType::MYSQL_TYPE_DATE
             {
-                json!(format!("{年:04}-{月:02}-{日:02}"))
-            } else if *微秒 == 0 {
-                json!(format!("{年:04}-{月:02}-{日:02} {时:02}:{分:02}:{秒:02}"))
+                json!(format!("{year:04}-{month:02}-{day_num:02}"))
+            } else if *micros == 0 {
+                json!(format!("{year:04}-{month:02}-{day_num:02} {hour:02}:{minute:02}:{second:02}"))
             } else {
                 json!(format!(
-                    "{年:04}-{月:02}-{日:02} {时:02}:{分:02}:{秒:02}.{微秒:06}"
+                    "{year:04}-{month:02}-{day_num:02} {hour:02}:{minute:02}:{second:02}.{micros:06}"
                 ))
             }
         }
-        MySQLValue::Time(负, 天, 时, 分, 秒, 微秒) => {
-            let 小时 = u32::from(*时) + 天 * 24;
-            let 符号 = if *负 { "-" } else { "" };
-            if *微秒 == 0 {
-                json!(format!("{符号}{小时:02}:{分:02}:{秒:02}"))
+        MySQLValue::Time(neg, day, hour, minute, second, micros) => {
+            let hour_num = u32::from(*hour) + day * 24;
+            let sign = if *neg { "-" } else { "" };
+            if *micros == 0 {
+                json!(format!("{sign}{hour_num:02}:{minute:02}:{second:02}"))
             } else {
-                json!(format!("{符号}{小时:02}:{分:02}:{秒:02}.{微秒:06}"))
+                json!(format!("{sign}{hour_num:02}:{minute:02}:{second:02}.{micros:06}"))
             }
         }
-        MySQLValue::Bytes(字节) => decode_mysql_bytes(列类型, 字节),
+        MySQLValue::Bytes(bytes) => decode_mysql_bytes(col_type, bytes),
     }
 }
 
-fn decode_mysql_bytes(列类型: ColumnType, 字节: &[u8]) -> JsonValue {
+fn decode_mysql_bytes(col_type: ColumnType, bytes: &[u8]) -> JsonValue {
     // DECIMAL 走的就是这条：MySQL 以文本回传，直接当字符串留住精度（设计文档 4.2）。
-    if 列类型 == ColumnType::MYSQL_TYPE_JSON {
-        return std::str::from_utf8(字节)
+    if col_type == ColumnType::MYSQL_TYPE_JSON {
+        return std::str::from_utf8(bytes)
             .ok()
-            .and_then(|文本| serde_json::from_str(文本).ok())
+            .and_then(|text| serde_json::from_str(text).ok())
             .unwrap_or(JsonValue::Null);
     }
-    match std::str::from_utf8(字节) {
-        Ok(文本) => JsonValue::String(文本.to_string()),
+    match std::str::from_utf8(bytes) {
+        Ok(text) => JsonValue::String(text.to_string()),
         // 真二进制列（BLOB / VARBINARY）转 base64，别丢数据也别塞坏 UTF-8。
         Err(_) => JsonValue::String(base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
-            字节,
+            bytes,
         )),
     }
 }

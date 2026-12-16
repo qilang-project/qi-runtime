@@ -34,7 +34,7 @@ fn get_req_handle_counter() -> &'static Mutex<i64> {
 /// 初始化 HTTP 模块
 #[no_mangle]
 pub extern "C" fn qi_http_init() -> i64 {
-    let _客户端 = get_http_client();
+    let _client = get_http_client();
     1 // 成功
 }
 
@@ -42,25 +42,27 @@ pub extern "C" fn qi_http_init() -> i64 {
 /// 失败时返回 Err(错误信息)，调用方转成字符串返回给 Qi。
 #[allow(non_snake_case)]
 fn exec_http_request(
-    方法: reqwest::Method,
-    地址: &str,
-    JSON体: Option<String>,
+    method: reqwest::Method,
+    addr: &str,
+    json_body: Option<String>,
 ) -> Result<String, String> {
-    let 客户端 = crate::io::tls_client::build_http_client()
+    let client = crate::io::tls_client::build_http_client()
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| format!("构建客户端失败: {}", e))?;
-    let mut 构建器 = 客户端.request(方法, 地址);
-    if let Some(体) = JSON体 {
-        构建器 = 构建器.header("Content-Type", "application/json").body(体);
+    let mut builder = client.request(method, addr);
+    if let Some(body) = json_body {
+        builder = builder
+            .header("Content-Type", "application/json")
+            .body(body);
     }
-    let 响应 = 构建器.send().map_err(|e| format!("请求失败: {}", e))?;
-    响应.text().map_err(|e| format!("读取响应失败: {}", e))
+    let response = builder.send().map_err(|e| format!("请求失败: {}", e))?;
+    response.text().map_err(|e| format!("读取响应失败: {}", e))
 }
 
 #[allow(non_snake_case)]
-fn to_c_string(文本: String) -> *mut c_char {
-    crate::stdlib::qi_str::rc_cstr_from_string(文本)
+fn to_c_string(text: String) -> *mut c_char {
+    crate::stdlib::qi_str::rc_cstr_from_string(text)
 }
 
 /// HTTP GET 请求
@@ -72,10 +74,10 @@ pub extern "C" fn qi_http_get(url: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 地址 = CStr::from_ptr(url).to_string_lossy().to_string();
-        match exec_http_request(reqwest::Method::GET, &地址, None) {
-            Ok(响应体) => to_c_string(响应体),
-            Err(错误) => to_c_string(format!("HTTP错误: {}", 错误)),
+        let addr = CStr::from_ptr(url).to_string_lossy().to_string();
+        match exec_http_request(reqwest::Method::GET, &addr, None) {
+            Ok(resp_body) => to_c_string(resp_body),
+            Err(err) => to_c_string(format!("HTTP错误: {}", err)),
         }
     }
 }
@@ -89,11 +91,11 @@ pub extern "C" fn qi_http_post(url: *const c_char, body: *const c_char) -> *mut 
     }
 
     unsafe {
-        let 地址 = CStr::from_ptr(url).to_string_lossy().to_string();
-        let 请求体 = CStr::from_ptr(body).to_string_lossy().to_string();
-        match exec_http_request(reqwest::Method::POST, &地址, Some(请求体)) {
-            Ok(响应体) => to_c_string(响应体),
-            Err(错误) => to_c_string(format!("HTTP错误: {}", 错误)),
+        let addr = CStr::from_ptr(url).to_string_lossy().to_string();
+        let req_body = CStr::from_ptr(body).to_string_lossy().to_string();
+        match exec_http_request(reqwest::Method::POST, &addr, Some(req_body)) {
+            Ok(resp_body) => to_c_string(resp_body),
+            Err(err) => to_c_string(format!("HTTP错误: {}", err)),
         }
     }
 }
@@ -116,14 +118,14 @@ pub extern "C" fn qi_http_download_file(url: *const c_char, path: *const c_char)
         return -1;
     }
 
-    let (地址, 目标) = unsafe {
+    let (addr, target) = unsafe {
         (
             CStr::from_ptr(url).to_string_lossy().to_string(),
             CStr::from_ptr(path).to_string_lossy().to_string(),
         )
     };
 
-    let 客户端 = match crate::io::tls_client::build_http_client()
+    let client = match crate::io::tls_client::build_http_client()
         .timeout(Duration::from_secs(300))
         .build()
     {
@@ -131,20 +133,20 @@ pub extern "C" fn qi_http_download_file(url: *const c_char, path: *const c_char)
         Err(_) => return -2,
     };
 
-    let 响应 = match 客户端.get(&地址).send() {
+    let response = match client.get(&addr).send() {
         Ok(r) => r,
         Err(_) => return -2,
     };
-    if !响应.status().is_success() {
+    if !response.status().is_success() {
         return -3;
     }
-    let 字节 = match 响应.bytes() {
+    let bytes = match response.bytes() {
         Ok(b) => b,
         Err(_) => return -2,
     };
 
-    match std::fs::write(&目标, &字节) {
-        Ok(()) => 字节.len() as i64,
+    match std::fs::write(&target, &bytes) {
+        Ok(()) => bytes.len() as i64,
         Err(_) => -4,
     }
 }
@@ -157,11 +159,11 @@ pub extern "C" fn qi_http_put(url: *const c_char, body: *const c_char) -> *mut c
     }
 
     unsafe {
-        let 地址 = CStr::from_ptr(url).to_string_lossy().to_string();
-        let 请求体 = CStr::from_ptr(body).to_string_lossy().to_string();
-        match exec_http_request(reqwest::Method::PUT, &地址, Some(请求体)) {
-            Ok(响应体) => to_c_string(响应体),
-            Err(错误) => to_c_string(format!("HTTP错误: {}", 错误)),
+        let addr = CStr::from_ptr(url).to_string_lossy().to_string();
+        let req_body = CStr::from_ptr(body).to_string_lossy().to_string();
+        match exec_http_request(reqwest::Method::PUT, &addr, Some(req_body)) {
+            Ok(resp_body) => to_c_string(resp_body),
+            Err(err) => to_c_string(format!("HTTP错误: {}", err)),
         }
     }
 }
@@ -174,10 +176,10 @@ pub extern "C" fn qi_http_delete(url: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 地址 = CStr::from_ptr(url).to_string_lossy().to_string();
-        match exec_http_request(reqwest::Method::DELETE, &地址, None) {
-            Ok(响应体) => to_c_string(响应体),
-            Err(错误) => to_c_string(format!("HTTP错误: {}", 错误)),
+        let addr = CStr::from_ptr(url).to_string_lossy().to_string();
+        match exec_http_request(reqwest::Method::DELETE, &addr, None) {
+            Ok(resp_body) => to_c_string(resp_body),
+            Err(err) => to_c_string(format!("HTTP错误: {}", err)),
         }
     }
 }
@@ -193,12 +195,10 @@ pub extern "C" fn qi_http_head(url: *const c_char) -> *mut c_char {
     // 真发 HEAD。原来走 HttpClient::execute —— 那是 simulate_http_request，
     // 永远 200，跟 获取状态码 同一个坑（见下）。
     unsafe {
-        let 地址 = CStr::from_ptr(url).to_string_lossy().to_string();
-        match real_status_code(reqwest::Method::HEAD, &地址) {
-            Ok(码) => crate::stdlib::qi_str::rc_cstr_from_string(format!("Status: {}", 码)),
-            Err(错误) => {
-                crate::stdlib::qi_str::rc_cstr_from_string(format!("HTTP错误: {}", 错误))
-            }
+        let addr = CStr::from_ptr(url).to_string_lossy().to_string();
+        match real_status_code(reqwest::Method::HEAD, &addr) {
+            Ok(code) => crate::stdlib::qi_str::rc_cstr_from_string(format!("Status: {}", code)),
+            Err(err) => crate::stdlib::qi_str::rc_cstr_from_string(format!("HTTP错误: {}", err)),
         }
     }
 }
@@ -206,16 +206,16 @@ pub extern "C" fn qi_http_head(url: *const c_char) -> *mut c_char {
 /// 真发一次请求，只要状态码。GET/POST 那几条 2026-05 就换成 reqwest 了，
 /// 获取状态码 / 请求头 两条一直留在旧的模拟客户端上没人发现 —— 直到
 /// tests/wasm/http断言.sh 拿原生和 wasm 对拍：服务器回 201，原生打出 200。
-fn real_status_code(方法: reqwest::Method, 地址: &str) -> Result<u16, String> {
-    let 客户端 = crate::io::tls_client::build_http_client()
+fn real_status_code(method: reqwest::Method, addr: &str) -> Result<u16, String> {
+    let client = crate::io::tls_client::build_http_client()
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| e.to_string())?;
-    let 响应 = 客户端
-        .request(方法, 地址)
+    let response = client
+        .request(method, addr)
         .send()
         .map_err(|e| e.to_string())?;
-    Ok(响应.status().as_u16())
+    Ok(response.status().as_u16())
 }
 
 /// HTTP PATCH 请求
@@ -227,11 +227,11 @@ pub extern "C" fn qi_http_patch(url: *const c_char, body: *const c_char) -> *mut
     }
 
     unsafe {
-        let 地址 = CStr::from_ptr(url).to_string_lossy().to_string();
-        let 请求体 = CStr::from_ptr(body).to_string_lossy().to_string();
-        match exec_http_request(reqwest::Method::PATCH, &地址, Some(请求体)) {
-            Ok(响应体) => to_c_string(响应体),
-            Err(错误) => to_c_string(format!("HTTP错误: {}", 错误)),
+        let addr = CStr::from_ptr(url).to_string_lossy().to_string();
+        let req_body = CStr::from_ptr(body).to_string_lossy().to_string();
+        match exec_http_request(reqwest::Method::PATCH, &addr, Some(req_body)) {
+            Ok(resp_body) => to_c_string(resp_body),
+            Err(err) => to_c_string(format!("HTTP错误: {}", err)),
         }
     }
 }
@@ -245,10 +245,10 @@ pub extern "C" fn qi_http_options(url: *const c_char) -> *mut c_char {
     }
 
     unsafe {
-        let 地址 = CStr::from_ptr(url).to_string_lossy().to_string();
-        match exec_http_request(reqwest::Method::OPTIONS, &地址, None) {
-            Ok(响应体) => to_c_string(响应体),
-            Err(错误) => to_c_string(format!("HTTP错误: {}", 错误)),
+        let addr = CStr::from_ptr(url).to_string_lossy().to_string();
+        match exec_http_request(reqwest::Method::OPTIONS, &addr, None) {
+            Ok(resp_body) => to_c_string(resp_body),
+            Err(err) => to_c_string(format!("HTTP错误: {}", err)),
         }
     }
 }
@@ -267,64 +267,64 @@ pub extern "C" fn qi_http_request(
         return std::ptr::null_mut();
     }
     unsafe {
-        let 方法字符串 = CStr::from_ptr(method).to_string_lossy().to_uppercase();
-        let 地址 = CStr::from_ptr(url).to_string_lossy().to_string();
-        let 头文本 = if headers_json.is_null() {
+        let method_str = CStr::from_ptr(method).to_string_lossy().to_uppercase();
+        let addr = CStr::from_ptr(url).to_string_lossy().to_string();
+        let header_text = if headers_json.is_null() {
             String::new()
         } else {
             CStr::from_ptr(headers_json).to_string_lossy().to_string()
         };
-        let 体文本 = if body.is_null() {
+        let body_text = if body.is_null() {
             String::new()
         } else {
             CStr::from_ptr(body).to_string_lossy().to_string()
         };
 
-        let 方法 = match reqwest::Method::from_bytes(方法字符串.as_bytes()) {
+        let method = match reqwest::Method::from_bytes(method_str.as_bytes()) {
             Ok(m) => m,
             Err(_) => reqwest::Method::GET,
         };
-        let 结果 = (|| -> Result<serde_json::Value, String> {
-            let 客户端 = crate::io::tls_client::build_http_client()
+        let result = (|| -> Result<serde_json::Value, String> {
+            let client = crate::io::tls_client::build_http_client()
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
                 .map_err(|e| e.to_string())?;
-            let mut 构建器 = 客户端.request(方法, &地址);
+            let mut builder = client.request(method, &addr);
             // 自定义头
-            if !头文本.is_empty() {
+            if !header_text.is_empty() {
                 if let Ok(serde_json::Value::Object(m)) =
-                    serde_json::from_str::<serde_json::Value>(&头文本)
+                    serde_json::from_str::<serde_json::Value>(&header_text)
                 {
                     for (k, v) in m {
                         if let Some(vs) = v.as_str() {
-                            构建器 = 构建器.header(k, vs);
+                            builder = builder.header(k, vs);
                         }
                     }
                 }
             }
-            if !体文本.is_empty() {
-                构建器 = 构建器.body(体文本);
+            if !body_text.is_empty() {
+                builder = builder.body(body_text);
             }
-            let 响应 = 构建器.send().map_err(|e| e.to_string())?;
-            let 状态 = 响应.status().as_u16();
-            let mut 头对象 = serde_json::Map::new();
-            for (k, v) in 响应.headers().iter() {
-                头对象.insert(
+            let response = builder.send().map_err(|e| e.to_string())?;
+            let state = response.status().as_u16();
+            let mut header_obj = serde_json::Map::new();
+            for (k, v) in response.headers().iter() {
+                header_obj.insert(
                     k.as_str().to_lowercase(),
                     serde_json::Value::String(v.to_str().unwrap_or("").to_string()),
                 );
             }
-            let 体 = 响应.text().map_err(|e| e.to_string())?;
-            Ok(serde_json::json!({"status": 状态, "headers": 头对象, "body": 体}))
+            let body = response.text().map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({"status": state, "headers": header_obj, "body": body}))
         })();
-        let 输出 = match 结果 {
+        let output = match result {
             Ok(v) => v.to_string(),
             Err(e) => {
                 serde_json::json!({"status":0,"headers":{},"body":format!("HTTP错误: {}", e)})
                     .to_string()
             }
         };
-        to_c_string(输出)
+        to_c_string(output)
     }
 }
 
@@ -336,10 +336,10 @@ pub extern "C" fn qi_http_request_create(method: *const c_char, url: *const c_ch
     }
 
     unsafe {
-        let 方法名 = CStr::from_ptr(method).to_string_lossy().to_string();
-        let 地址 = CStr::from_ptr(url).to_string_lossy().to_string();
+        let method_name = CStr::from_ptr(method).to_string_lossy().to_string();
+        let addr = CStr::from_ptr(url).to_string_lossy().to_string();
 
-        let 方法 = match 方法名.to_uppercase().as_str() {
+        let method = match method_name.to_uppercase().as_str() {
             "GET" => HttpMethod::Get,
             "POST" => HttpMethod::Post,
             "PUT" => HttpMethod::Put,
@@ -350,17 +350,17 @@ pub extern "C" fn qi_http_request_create(method: *const c_char, url: *const c_ch
             _ => HttpMethod::Get,
         };
 
-        let mut 请求 = HttpRequest::get(地址);
-        请求.method = 方法;
+        let mut req = HttpRequest::get(addr);
+        req.method = method;
 
-        let mut 句柄计数 = get_req_handle_counter().lock().unwrap();
-        *句柄计数 += 1;
-        let 句柄 = *句柄计数;
+        let mut handle_counter = get_req_handle_counter().lock().unwrap();
+        *handle_counter += 1;
+        let handle = *handle_counter;
 
-        let mut 请求池 = get_req_pool().lock().unwrap();
-        请求池.insert(句柄, 请求);
+        let mut req_pool = get_req_pool().lock().unwrap();
+        req_pool.insert(handle, req);
 
-        句柄
+        handle
     }
 }
 
@@ -376,12 +376,12 @@ pub extern "C" fn qi_http_request_set_header(
     }
 
     unsafe {
-        let 头名称 = CStr::from_ptr(name).to_string_lossy().to_string();
-        let 头值 = CStr::from_ptr(value).to_string_lossy().to_string();
+        let header_name = CStr::from_ptr(name).to_string_lossy().to_string();
+        let header_val = CStr::from_ptr(value).to_string_lossy().to_string();
 
-        let mut 请求池 = get_req_pool().lock().unwrap();
-        if let Some(请求) = 请求池.get_mut(&handle) {
-            请求.headers.insert(头名称, 头值);
+        let mut req_pool = get_req_pool().lock().unwrap();
+        if let Some(req) = req_pool.get_mut(&handle) {
+            req.headers.insert(header_name, header_val);
             1
         } else {
             0
@@ -397,11 +397,11 @@ pub extern "C" fn qi_http_request_set_body(handle: i64, body: *const c_char) -> 
     }
 
     unsafe {
-        let 请求体 = CStr::from_ptr(body).to_string_lossy().to_string();
+        let req_body = CStr::from_ptr(body).to_string_lossy().to_string();
 
-        let mut 请求池 = get_req_pool().lock().unwrap();
-        if let Some(请求) = 请求池.get_mut(&handle) {
-            请求.body = Some(请求体.into_bytes());
+        let mut req_pool = get_req_pool().lock().unwrap();
+        if let Some(req) = req_pool.get_mut(&handle) {
+            req.body = Some(req_body.into_bytes());
             1
         } else {
             0
@@ -416,9 +416,9 @@ pub extern "C" fn qi_http_request_set_timeout(handle: i64, timeout_ms: i64) -> i
         return 0;
     }
 
-    let mut 请求池 = get_req_pool().lock().unwrap();
-    if let Some(请求) = 请求池.get_mut(&handle) {
-        请求.timeout = Duration::from_millis(timeout_ms as u64);
+    let mut req_pool = get_req_pool().lock().unwrap();
+    if let Some(req) = req_pool.get_mut(&handle) {
+        req.timeout = Duration::from_millis(timeout_ms as u64);
         1
     } else {
         0
@@ -448,36 +448,36 @@ pub extern "C" fn qi_http_request_set_timeout_secs(handle: i64, timeout_s: i64) 
 /// 与 qi_http_request 同一实现，把请求池里的 method/url/headers/body/timeout 全部带上。
 #[no_mangle]
 pub extern "C" fn qi_http_request_execute(handle: i64) -> *mut c_char {
-    let 请求 = {
-        let mut 请求池 = get_req_pool().lock().unwrap();
-        请求池.remove(&handle)
+    let req = {
+        let mut req_pool = get_req_pool().lock().unwrap();
+        req_pool.remove(&handle)
     };
-    let 请求 = match 请求 {
+    let req = match req {
         Some(r) => r,
         None => return std::ptr::null_mut(),
     };
 
-    let 结果 = (|| -> Result<String, String> {
-        let 客户端 = crate::io::tls_client::build_http_client()
-            .timeout(请求.timeout)
+    let result = (|| -> Result<String, String> {
+        let client = crate::io::tls_client::build_http_client()
+            .timeout(req.timeout)
             .build()
             .map_err(|e| format!("构建客户端失败: {}", e))?;
-        let 方法 = reqwest::Method::from_bytes(请求.method.as_str().as_bytes())
+        let method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
             .unwrap_or(reqwest::Method::GET);
-        let mut 构建器 = 客户端.request(方法, &请求.url);
-        for (k, v) in 请求.headers.iter() {
-            构建器 = 构建器.header(k, v);
+        let mut builder = client.request(method, &req.url);
+        for (k, v) in req.headers.iter() {
+            builder = builder.header(k, v);
         }
-        if let Some(体) = 请求.body {
-            构建器 = 构建器.body(体);
+        if let Some(body) = req.body {
+            builder = builder.body(body);
         }
-        let 响应 = 构建器.send().map_err(|e| format!("请求失败: {}", e))?;
-        响应.text().map_err(|e| format!("读取响应失败: {}", e))
+        let response = builder.send().map_err(|e| format!("请求失败: {}", e))?;
+        response.text().map_err(|e| format!("读取响应失败: {}", e))
     })();
 
-    match 结果 {
-        Ok(响应体) => crate::stdlib::qi_str::rc_cstr_from_string(响应体),
-        Err(错误) => crate::stdlib::qi_str::rc_cstr_from_string(format!("HTTP错误: {}", 错误)),
+    match result {
+        Ok(resp_body) => crate::stdlib::qi_str::rc_cstr_from_string(resp_body),
+        Err(err) => crate::stdlib::qi_str::rc_cstr_from_string(format!("HTTP错误: {}", err)),
     }
 }
 
@@ -488,9 +488,9 @@ pub extern "C" fn qi_http_get_status(url: *const c_char) -> i64 {
     if url.is_null() {
         return -1;
     }
-    let 地址 = unsafe { CStr::from_ptr(url).to_string_lossy().to_string() };
-    match real_status_code(reqwest::Method::GET, &地址) {
-        Ok(码) => 码 as i64,
+    let addr = unsafe { CStr::from_ptr(url).to_string_lossy().to_string() };
+    match real_status_code(reqwest::Method::GET, &addr) {
+        Ok(code) => code as i64,
         Err(_) => -1,
     }
 }
@@ -513,47 +513,47 @@ pub extern "C" fn qi_http_request_execute_to_file(handle: i64, path: *const c_ch
     if path.is_null() {
         return -1;
     }
-    let 目标 = unsafe { CStr::from_ptr(path).to_string_lossy().to_string() };
+    let target = unsafe { CStr::from_ptr(path).to_string_lossy().to_string() };
 
-    let 请求 = {
-        let mut 请求池 = get_req_pool().lock().unwrap();
-        请求池.remove(&handle)
+    let req = {
+        let mut req_pool = get_req_pool().lock().unwrap();
+        req_pool.remove(&handle)
     };
-    let 请求 = match 请求 {
+    let req = match req {
         Some(r) => r,
         None => return -1,
     };
 
-    let 客户端 = match crate::io::tls_client::build_http_client()
-        .timeout(请求.timeout)
+    let client = match crate::io::tls_client::build_http_client()
+        .timeout(req.timeout)
         .build()
     {
         Ok(c) => c,
         Err(_) => return -2,
     };
-    let 方法 = reqwest::Method::from_bytes(请求.method.as_str().as_bytes())
-        .unwrap_or(reqwest::Method::GET);
-    let mut 构建器 = 客户端.request(方法, &请求.url);
-    for (k, v) in 请求.headers.iter() {
-        构建器 = 构建器.header(k, v);
+    let method =
+        reqwest::Method::from_bytes(req.method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut builder = client.request(method, &req.url);
+    for (k, v) in req.headers.iter() {
+        builder = builder.header(k, v);
     }
-    if let Some(体) = 请求.body {
-        构建器 = 构建器.body(体);
+    if let Some(body) = req.body {
+        builder = builder.body(body);
     }
 
-    let 响应 = match 构建器.send() {
+    let response = match builder.send() {
         Ok(r) => r,
         Err(_) => return -2,
     };
-    if !响应.status().is_success() {
+    if !response.status().is_success() {
         return -3;
     }
-    let 字节 = match 响应.bytes() {
+    let bytes = match response.bytes() {
         Ok(b) => b,
         Err(_) => return -2,
     };
-    match std::fs::write(&目标, &字节) {
-        Ok(()) => 字节.len() as i64,
+    match std::fs::write(&target, &bytes) {
+        Ok(()) => bytes.len() as i64,
         Err(_) => -4,
     }
 }
@@ -583,28 +583,28 @@ mod tests {
     // 在没有外网的 CI 上也是稳定的几毫秒。
     #[test]
     fn test_download_fail_leaves_no_partial_file() {
-        let 目标 = std::env::temp_dir().join("qi下载失败测试.bin");
-        let _ = std::fs::remove_file(&目标);
+        let target = std::env::temp_dir().join("qi下载失败测试.bin");
+        let _ = std::fs::remove_file(&target);
 
-        let 网址 = CString::new("http://127.0.0.1:1/不存在").unwrap();
-        let 路径 = CString::new(目标.to_string_lossy().as_ref()).unwrap();
-        let 结果 = qi_http_download_file(网址.as_ptr(), 路径.as_ptr());
+        let url = CString::new("http://127.0.0.1:1/不存在").unwrap();
+        let path = CString::new(target.to_string_lossy().as_ref()).unwrap();
+        let result = qi_http_download_file(url.as_ptr(), path.as_ptr());
 
-        assert_eq!(结果, -2, "连不上应当返回 -2");
-        assert!(!目标.exists(), "请求失败时不该创建文件");
+        assert_eq!(result, -2, "连不上应当返回 -2");
+        assert!(!target.exists(), "请求失败时不该创建文件");
     }
 
     #[test]
     fn test_download_null_arg_returns_neg1() {
-        let 路径 = CString::new("/tmp/qi下载空参测试.bin").unwrap();
+        let path = CString::new("/tmp/qi下载空参测试.bin").unwrap();
         assert_eq!(
-            qi_http_download_file(std::ptr::null(), 路径.as_ptr()),
+            qi_http_download_file(std::ptr::null(), path.as_ptr()),
             -1,
             "网址为空"
         );
-        let 网址 = CString::new("http://127.0.0.1:1/x").unwrap();
+        let url = CString::new("http://127.0.0.1:1/x").unwrap();
         assert_eq!(
-            qi_http_download_file(网址.as_ptr(), std::ptr::null()),
+            qi_http_download_file(url.as_ptr(), std::ptr::null()),
             -1,
             "路径为空"
         );
@@ -678,20 +678,20 @@ pub extern "C" fn qi_http_server_create(host: *const c_char, port: i64) -> i64 {
     }
 
     unsafe {
-        let 主机 = CStr::from_ptr(host).to_string_lossy().to_string();
-        let 端口 = port as u16; // Convert i64 to u16 for TCP port
-        let 地址 = format!("{}:{}", 主机, 端口);
+        let host = CStr::from_ptr(host).to_string_lossy().to_string();
+        let port = port as u16; // Convert i64 to u16 for TCP port
+        let addr = format!("{}:{}", host, port);
 
-        match TcpListener::bind(&地址) {
-            Ok(监听器) => {
-                let mut 计数器 = get_server_handle_counter().lock().unwrap();
-                *计数器 += 1;
-                let 句柄 = *计数器;
+        match TcpListener::bind(&addr) {
+            Ok(tcp_listener) => {
+                let mut counter = get_server_handle_counter().lock().unwrap();
+                *counter += 1;
+                let handle = *counter;
 
-                let mut 服务器池 = get_server_pool().lock().unwrap();
-                服务器池.insert(句柄, 监听器);
+                let mut server_pool = get_server_pool().lock().unwrap();
+                server_pool.insert(handle, tcp_listener);
 
-                句柄
+                handle
             }
             Err(_) => -1,
         }
@@ -703,19 +703,19 @@ pub extern "C" fn qi_http_server_create(host: *const c_char, port: i64) -> i64 {
 /// 返回字符串需要调用 qi_http_free_string 释放
 #[no_mangle]
 pub extern "C" fn qi_http_server_accept(server_handle: i64) -> *mut c_char {
-    let mut 服务器池 = get_server_pool().lock().unwrap();
+    let mut server_pool = get_server_pool().lock().unwrap();
 
-    if let Some(监听器) = 服务器池.get_mut(&server_handle) {
-        match 监听器.accept() {
-            Ok((mut 流, _地址)) => {
+    if let Some(tcp_listener) = server_pool.get_mut(&server_handle) {
+        match tcp_listener.accept() {
+            Ok((mut stream, _addr)) => {
                 // 读取HTTP请求
-                let mut 缓冲 = vec![0u8; 8192];
-                match 流.read(&mut 缓冲) {
-                    Ok(大小) => {
-                        if 大小 > 0 {
-                            if let Ok(请求文本) = String::from_utf8(缓冲[..大小].to_vec()) {
+                let mut buf = vec![0u8; 8192];
+                match stream.read(&mut buf) {
+                    Ok(size) => {
+                        if size > 0 {
+                            if let Ok(req_text) = String::from_utf8(buf[..size].to_vec()) {
                                 // 返回完整的HTTP请求文本
-                                return crate::stdlib::qi_str::rc_cstr_from_string(请求文本);
+                                return crate::stdlib::qi_str::rc_cstr_from_string(req_text);
                             }
                         }
                     }
@@ -742,34 +742,33 @@ pub extern "C" fn qi_http_server_handle_request(
         return std::ptr::null_mut();
     }
 
-    let mut 服务器池 = get_server_pool().lock().unwrap();
+    let mut server_pool = get_server_pool().lock().unwrap();
 
-    if let Some(监听器) = 服务器池.get_mut(&server_handle) {
-        match 监听器.accept() {
-            Ok((mut 流, _地址)) => {
+    if let Some(tcp_listener) = server_pool.get_mut(&server_handle) {
+        match tcp_listener.accept() {
+            Ok((mut stream, _addr)) => {
                 // 读取HTTP请求
-                let mut 缓冲 = vec![0u8; 8192];
-                let 请求信息 = match 流.read(&mut 缓冲) {
-                    Ok(大小) if 大小 > 0 => {
-                        if let Ok(请求文本) = String::from_utf8(缓冲[..大小].to_vec()) {
+                let mut buf = vec![0u8; 8192];
+                let req_info = match stream.read(&mut buf) {
+                    Ok(size) if size > 0 => {
+                        if let Ok(req_text) = String::from_utf8(buf[..size].to_vec()) {
                             // 解析请求行
-                            if let Some(首行) = 请求文本.lines().next() {
-                                let 部分: Vec<&str> = 首行.split_whitespace().collect();
-                                if 部分.len() >= 2 {
-                                    let 方法 = 部分[0];
-                                    let 路径 = 部分[1];
+                            if let Some(first_line) = req_text.lines().next() {
+                                let part_item: Vec<&str> = first_line.split_whitespace().collect();
+                                if part_item.len() >= 2 {
+                                    let method = part_item[0];
+                                    let path = part_item[1];
 
                                     // 查找请求体（在空行之后）
-                                    let 请求体 = if let Some(位置) = 请求文本.find("\r\n\r\n")
-                                    {
-                                        请求文本[位置 + 4..].to_string()
-                                    } else if let Some(位置) = 请求文本.find("\n\n") {
-                                        请求文本[位置 + 2..].to_string()
+                                    let req_body = if let Some(pos) = req_text.find("\r\n\r\n") {
+                                        req_text[pos + 4..].to_string()
+                                    } else if let Some(pos) = req_text.find("\n\n") {
+                                        req_text[pos + 2..].to_string()
                                     } else {
                                         String::new()
                                     };
 
-                                    Some(format!("{}|{}|{}", 方法, 路径, 请求体))
+                                    Some(format!("{}|{}|{}", method, path, req_body))
                                 } else {
                                     None
                                 }
@@ -785,8 +784,8 @@ pub extern "C" fn qi_http_server_handle_request(
 
                 // 发送响应
                 unsafe {
-                    let 响应体 = CStr::from_ptr(response_body).to_string_lossy();
-                    let 状态文本 = match status_code {
+                    let resp_body = CStr::from_ptr(response_body).to_string_lossy();
+                    let status_text = match status_code {
                         200 => "OK",
                         201 => "Created",
                         400 => "Bad Request",
@@ -795,21 +794,21 @@ pub extern "C" fn qi_http_server_handle_request(
                         _ => "Unknown",
                     };
 
-                    let 响应 = format!(
+                    let response = format!(
                         "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
                         status_code,
-                        状态文本,
-                        响应体.len(),
-                        响应体
+                        status_text,
+                        resp_body.len(),
+                        resp_body
                     );
 
-                    let _ = 流.write_all(响应.as_bytes());
-                    let _ = 流.flush();
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
                 }
 
                 // 返回请求信息
-                if let Some(信息) = 请求信息 {
-                    return crate::stdlib::qi_str::rc_cstr_from_string(信息);
+                if let Some(info) = req_info {
+                    return crate::stdlib::qi_str::rc_cstr_from_string(info);
                 }
             }
             Err(_) => {}
@@ -841,8 +840,8 @@ pub extern "C" fn qi_http_server_send_response(
 /// 返回 1 成功，0 失败
 #[no_mangle]
 pub extern "C" fn qi_http_server_close(server_handle: i64) -> i64 {
-    let mut 服务器池 = get_server_pool().lock().unwrap();
-    if 服务器池.remove(&server_handle).is_some() {
+    let mut server_pool = get_server_pool().lock().unwrap();
+    if server_pool.remove(&server_handle).is_some() {
         1
     } else {
         0

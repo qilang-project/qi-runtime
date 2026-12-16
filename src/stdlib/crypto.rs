@@ -8,13 +8,13 @@ use sha2::{Digest, Sha256, Sha512};
 
 /// 摘要转小写十六进制。digest 0.11 的输出数组（hybrid_array::Array）不再实现
 /// LowerHex，`format!("{:x}", 结果)` 编不过，逐字节拼。
-fn to_hex(字节: &[u8]) -> String {
+fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
-    let mut 串 = String::with_capacity(字节.len() * 2);
-    for b in 字节 {
-        let _ = write!(串, "{:02x}", b);
+    let mut str_val = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(str_val, "{:02x}", b);
     }
-    串
+    str_val
 }
 
 /// 加密操作类型
@@ -22,15 +22,15 @@ fn to_hex(字节: &[u8]) -> String {
 #[allow(non_camel_case_types)]
 pub enum CryptoOp {
     /// MD5 哈希
-    MD5哈希,
+    Md5Hash,
     /// SHA256 哈希
-    SHA256哈希,
+    Sha256Hash,
     /// SHA512 哈希
-    SHA512哈希,
+    Sha512Hash,
     /// Base64 编码
-    Base64编码,
+    Base64Encode,
     /// Base64 解码
-    Base64解码,
+    Base64Decode,
     /// HMAC-SHA256 消息认证码
     HMAC_SHA256,
     /// HMAC-SHA512 消息认证码
@@ -72,35 +72,33 @@ impl CryptoModule {
     }
 
     /// 设置编码格式
-    pub fn set_encoding(&mut self, 格式: EncodingFormat) {
-        self.encoding_format = 格式;
+    pub fn set_encoding(&mut self, fmt_kind: EncodingFormat) {
+        self.encoding_format = fmt_kind;
     }
 
     /// 执行加密操作
-    pub fn execute_op(
-        &self, 操作: CryptoOp, 参数: &[StdlibValue]
-    ) -> StdlibResult<StdlibValue> {
-        match 操作 {
-            CryptoOp::MD5哈希 => self.md5_hash(参数),
-            CryptoOp::SHA256哈希 => self.sha256_hash(参数),
-            CryptoOp::SHA512哈希 => self.sha512_hash(参数),
-            CryptoOp::Base64编码 => self.base64_encode(参数),
-            CryptoOp::Base64解码 => self.base64_decode(参数),
-            CryptoOp::HMAC_SHA256 => self.hmac_sha256(参数),
-            CryptoOp::HMAC_SHA512 => self.hmac_sha512(参数),
+    pub fn execute_op(&self, op: CryptoOp, params: &[StdlibValue]) -> StdlibResult<StdlibValue> {
+        match op {
+            CryptoOp::Md5Hash => self.md5_hash(params),
+            CryptoOp::Sha256Hash => self.sha256_hash(params),
+            CryptoOp::Sha512Hash => self.sha512_hash(params),
+            CryptoOp::Base64Encode => self.base64_encode(params),
+            CryptoOp::Base64Decode => self.base64_decode(params),
+            CryptoOp::HMAC_SHA256 => self.hmac_sha256(params),
+            CryptoOp::HMAC_SHA512 => self.hmac_sha512(params),
         }
     }
 
     /// 计算 MD5 哈希
-    fn md5_hash(&self, 参数: &[StdlibValue]) -> StdlibResult<StdlibValue> {
-        if 参数.is_empty() {
+    fn md5_hash(&self, params: &[StdlibValue]) -> StdlibResult<StdlibValue> {
+        if params.is_empty() {
             return Err(StdlibError::CryptoError {
                 operation: "md5哈希".to_string(),
                 message: "需要字符串参数".to_string(),
             });
         }
 
-        let 输入 = match &参数[0] {
+        let input = match &params[0] {
             StdlibValue::String(s) => s.as_bytes(),
             _ => {
                 return Err(StdlibError::CryptoError {
@@ -110,30 +108,30 @@ impl CryptoModule {
             }
         };
 
-        let mut 哈希器 = Md5::new();
-        哈希器.update(输入);
-        let 结果 = 哈希器.finalize();
+        let mut hasher = Md5::new();
+        hasher.update(input);
+        let result = hasher.finalize();
 
-        let 哈希值 = match self.encoding_format {
-            EncodingFormat::Hex => to_hex(&结果),
+        let hash_val = match self.encoding_format {
+            EncodingFormat::Hex => to_hex(&result),
             EncodingFormat::Base64 => {
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 结果)
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, result)
             }
         };
 
-        Ok(StdlibValue::String(哈希值))
+        Ok(StdlibValue::String(hash_val))
     }
 
     /// 计算 SHA256 哈希
-    fn sha256_hash(&self, 参数: &[StdlibValue]) -> StdlibResult<StdlibValue> {
-        if 参数.is_empty() {
+    fn sha256_hash(&self, params: &[StdlibValue]) -> StdlibResult<StdlibValue> {
+        if params.is_empty() {
             return Err(StdlibError::CryptoError {
                 operation: "sha256哈希".to_string(),
                 message: "需要字符串参数".to_string(),
             });
         }
 
-        let 输入 = match &参数[0] {
+        let input = match &params[0] {
             StdlibValue::String(s) => s.as_bytes(),
             _ => {
                 return Err(StdlibError::CryptoError {
@@ -143,30 +141,30 @@ impl CryptoModule {
             }
         };
 
-        let mut 哈希器 = Sha256::new();
-        哈希器.update(输入);
-        let 结果 = 哈希器.finalize();
+        let mut hasher = Sha256::new();
+        hasher.update(input);
+        let result = hasher.finalize();
 
-        let 哈希值 = match self.encoding_format {
-            EncodingFormat::Hex => to_hex(&结果),
+        let hash_val = match self.encoding_format {
+            EncodingFormat::Hex => to_hex(&result),
             EncodingFormat::Base64 => {
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 结果)
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, result)
             }
         };
 
-        Ok(StdlibValue::String(哈希值))
+        Ok(StdlibValue::String(hash_val))
     }
 
     /// 计算 SHA512 哈希
-    fn sha512_hash(&self, 参数: &[StdlibValue]) -> StdlibResult<StdlibValue> {
-        if 参数.is_empty() {
+    fn sha512_hash(&self, params: &[StdlibValue]) -> StdlibResult<StdlibValue> {
+        if params.is_empty() {
             return Err(StdlibError::CryptoError {
                 operation: "sha512哈希".to_string(),
                 message: "需要字符串参数".to_string(),
             });
         }
 
-        let 输入 = match &参数[0] {
+        let input = match &params[0] {
             StdlibValue::String(s) => s.as_bytes(),
             _ => {
                 return Err(StdlibError::CryptoError {
@@ -176,30 +174,30 @@ impl CryptoModule {
             }
         };
 
-        let mut 哈希器 = Sha512::new();
-        哈希器.update(输入);
-        let 结果 = 哈希器.finalize();
+        let mut hasher = Sha512::new();
+        hasher.update(input);
+        let result = hasher.finalize();
 
-        let 哈希值 = match self.encoding_format {
-            EncodingFormat::Hex => to_hex(&结果),
+        let hash_val = match self.encoding_format {
+            EncodingFormat::Hex => to_hex(&result),
             EncodingFormat::Base64 => {
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 结果)
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, result)
             }
         };
 
-        Ok(StdlibValue::String(哈希值))
+        Ok(StdlibValue::String(hash_val))
     }
 
     /// Base64 编码
-    fn base64_encode(&self, 参数: &[StdlibValue]) -> StdlibResult<StdlibValue> {
-        if 参数.is_empty() {
+    fn base64_encode(&self, params: &[StdlibValue]) -> StdlibResult<StdlibValue> {
+        if params.is_empty() {
             return Err(StdlibError::CryptoError {
                 operation: "base64编码".to_string(),
                 message: "需要字符串参数".to_string(),
             });
         }
 
-        let 输入 = match &参数[0] {
+        let input = match &params[0] {
             StdlibValue::String(s) => s.as_bytes(),
             _ => {
                 return Err(StdlibError::CryptoError {
@@ -209,20 +207,20 @@ impl CryptoModule {
             }
         };
 
-        let 编码结果 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 输入);
-        Ok(StdlibValue::String(编码结果))
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, input);
+        Ok(StdlibValue::String(encoded))
     }
 
     /// Base64 解码
-    fn base64_decode(&self, 参数: &[StdlibValue]) -> StdlibResult<StdlibValue> {
-        if 参数.is_empty() {
+    fn base64_decode(&self, params: &[StdlibValue]) -> StdlibResult<StdlibValue> {
+        if params.is_empty() {
             return Err(StdlibError::CryptoError {
                 operation: "base64解码".to_string(),
                 message: "需要字符串参数".to_string(),
             });
         }
 
-        let 输入 = match &参数[0] {
+        let input = match &params[0] {
             StdlibValue::String(s) => s,
             _ => {
                 return Err(StdlibError::CryptoError {
@@ -232,30 +230,32 @@ impl CryptoModule {
             }
         };
 
-        let 解码字节 = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, 输入)
-            .map_err(|e| StdlibError::CryptoError {
-                operation: "base64解码".to_string(),
-                message: format!("Base64解码失败: {}", e),
-            })?;
+        let decoded_bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, input).map_err(
+                |e| StdlibError::CryptoError {
+                    operation: "base64解码".to_string(),
+                    message: format!("Base64解码失败: {}", e),
+                },
+            )?;
 
-        let 结果 = String::from_utf8(解码字节).map_err(|e| StdlibError::CryptoError {
+        let result = String::from_utf8(decoded_bytes).map_err(|e| StdlibError::CryptoError {
             operation: "base64解码".to_string(),
             message: format!("UTF-8转换失败: {}", e),
         })?;
 
-        Ok(StdlibValue::String(结果))
+        Ok(StdlibValue::String(result))
     }
 
     /// 计算 HMAC-SHA256 消息认证码
-    fn hmac_sha256(&self, 参数: &[StdlibValue]) -> StdlibResult<StdlibValue> {
-        if 参数.len() < 2 {
+    fn hmac_sha256(&self, params: &[StdlibValue]) -> StdlibResult<StdlibValue> {
+        if params.len() < 2 {
             return Err(StdlibError::CryptoError {
                 operation: "hmac_sha256".to_string(),
                 message: "需要消息和密钥两个参数".to_string(),
             });
         }
 
-        let 消息 = match &参数[0] {
+        let msg = match &params[0] {
             StdlibValue::String(s) => s.as_bytes(),
             _ => {
                 return Err(StdlibError::CryptoError {
@@ -265,7 +265,7 @@ impl CryptoModule {
             }
         };
 
-        let 密钥 = match &参数[1] {
+        let secret_key = match &params[1] {
             StdlibValue::String(s) => s.as_bytes(),
             _ => {
                 return Err(StdlibError::CryptoError {
@@ -278,35 +278,36 @@ impl CryptoModule {
         use hmac::{Hmac, KeyInit, Mac};
         type HmacSha256 = Hmac<Sha256>;
 
-        let mut mac = HmacSha256::new_from_slice(密钥).map_err(|e| StdlibError::CryptoError {
-            operation: "hmac_sha256".to_string(),
-            message: format!("HMAC初始化失败: {}", e),
-        })?;
+        let mut mac =
+            HmacSha256::new_from_slice(secret_key).map_err(|e| StdlibError::CryptoError {
+                operation: "hmac_sha256".to_string(),
+                message: format!("HMAC初始化失败: {}", e),
+            })?;
 
-        mac.update(消息);
-        let 结果 = mac.finalize();
-        let 认证码字节 = 结果.into_bytes();
+        mac.update(msg);
+        let result = mac.finalize();
+        let auth_bytes = result.into_bytes();
 
-        let 哈希值 = match self.encoding_format {
-            EncodingFormat::Hex => to_hex(&认证码字节),
+        let hash_val = match self.encoding_format {
+            EncodingFormat::Hex => to_hex(&auth_bytes),
             EncodingFormat::Base64 => {
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 认证码字节)
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, auth_bytes)
             }
         };
 
-        Ok(StdlibValue::String(哈希值))
+        Ok(StdlibValue::String(hash_val))
     }
 
     /// 计算 HMAC-SHA512 消息认证码
-    fn hmac_sha512(&self, 参数: &[StdlibValue]) -> StdlibResult<StdlibValue> {
-        if 参数.len() < 2 {
+    fn hmac_sha512(&self, params: &[StdlibValue]) -> StdlibResult<StdlibValue> {
+        if params.len() < 2 {
             return Err(StdlibError::CryptoError {
                 operation: "hmac_sha512".to_string(),
                 message: "需要消息和密钥两个参数".to_string(),
             });
         }
 
-        let 消息 = match &参数[0] {
+        let msg = match &params[0] {
             StdlibValue::String(s) => s.as_bytes(),
             _ => {
                 return Err(StdlibError::CryptoError {
@@ -316,7 +317,7 @@ impl CryptoModule {
             }
         };
 
-        let 密钥 = match &参数[1] {
+        let secret_key = match &params[1] {
             StdlibValue::String(s) => s.as_bytes(),
             _ => {
                 return Err(StdlibError::CryptoError {
@@ -329,23 +330,24 @@ impl CryptoModule {
         use hmac::{Hmac, KeyInit, Mac};
         type HmacSha512 = Hmac<Sha512>;
 
-        let mut mac = HmacSha512::new_from_slice(密钥).map_err(|e| StdlibError::CryptoError {
-            operation: "hmac_sha512".to_string(),
-            message: format!("HMAC初始化失败: {}", e),
-        })?;
+        let mut mac =
+            HmacSha512::new_from_slice(secret_key).map_err(|e| StdlibError::CryptoError {
+                operation: "hmac_sha512".to_string(),
+                message: format!("HMAC初始化失败: {}", e),
+            })?;
 
-        mac.update(消息);
-        let 结果 = mac.finalize();
-        let 认证码字节 = 结果.into_bytes();
+        mac.update(msg);
+        let result = mac.finalize();
+        let auth_bytes = result.into_bytes();
 
-        let 哈希值 = match self.encoding_format {
-            EncodingFormat::Hex => to_hex(&认证码字节),
+        let hash_val = match self.encoding_format {
+            EncodingFormat::Hex => to_hex(&auth_bytes),
             EncodingFormat::Base64 => {
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, 认证码字节)
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, auth_bytes)
             }
         };
 
-        Ok(StdlibValue::String(哈希值))
+        Ok(StdlibValue::String(hash_val))
     }
 }
 
@@ -361,13 +363,13 @@ mod tests {
 
     #[test]
     fn test_md5_hash() {
-        let 加密 = CryptoModule::new();
-        let 参数 = vec![StdlibValue::String("hello".to_string())];
-        let 结果 = 加密.md5_hash(&参数).unwrap();
+        let crypto = CryptoModule::new();
+        let params = vec![StdlibValue::String("hello".to_string())];
+        let result = crypto.md5_hash(&params).unwrap();
 
-        match 结果 {
-            StdlibValue::String(哈希值) => {
-                assert_eq!(哈希值, "5d41402abc4b2a76b9719d911017c592");
+        match result {
+            StdlibValue::String(hash_val) => {
+                assert_eq!(hash_val, "5d41402abc4b2a76b9719d911017c592");
             }
             _ => panic!("期望字符串结果"),
         }
@@ -375,14 +377,14 @@ mod tests {
 
     #[test]
     fn test_sha256_hash() {
-        let 加密 = CryptoModule::new();
-        let 参数 = vec![StdlibValue::String("hello".to_string())];
-        let 结果 = 加密.sha256_hash(&参数).unwrap();
+        let crypto = CryptoModule::new();
+        let params = vec![StdlibValue::String("hello".to_string())];
+        let result = crypto.sha256_hash(&params).unwrap();
 
-        match 结果 {
-            StdlibValue::String(哈希值) => {
+        match result {
+            StdlibValue::String(hash_val) => {
                 assert_eq!(
-                    哈希值,
+                    hash_val,
                     "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
                 );
             }
@@ -392,13 +394,13 @@ mod tests {
 
     #[test]
     fn test_sha512_hash() {
-        let 加密 = CryptoModule::new();
-        let 参数 = vec![StdlibValue::String("hello".to_string())];
-        let 结果 = 加密.sha512_hash(&参数).unwrap();
+        let crypto = CryptoModule::new();
+        let params = vec![StdlibValue::String("hello".to_string())];
+        let result = crypto.sha512_hash(&params).unwrap();
 
-        match 结果 {
-            StdlibValue::String(哈希值) => {
-                assert!(哈希值.starts_with("9b71d224bd62f3785d96d46ad3ea3d73"));
+        match result {
+            StdlibValue::String(hash_val) => {
+                assert!(hash_val.starts_with("9b71d224bd62f3785d96d46ad3ea3d73"));
             }
             _ => panic!("期望字符串结果"),
         }
@@ -406,23 +408,23 @@ mod tests {
 
     #[test]
     fn test_base64_roundtrip() {
-        let 加密 = CryptoModule::new();
+        let crypto = CryptoModule::new();
 
         // 测试编码
-        let 参数 = vec![StdlibValue::String("hello world".to_string())];
-        let 编码结果 = 加密.base64_encode(&参数).unwrap();
+        let params = vec![StdlibValue::String("hello world".to_string())];
+        let encoded = crypto.base64_encode(&params).unwrap();
 
-        match 编码结果 {
+        match encoded {
             StdlibValue::String(s) => {
                 assert_eq!(s, "aGVsbG8gd29ybGQ=");
 
                 // 测试解码
-                let 解码参数 = vec![StdlibValue::String(s)];
-                let 解码结果 = 加密.base64_decode(&解码参数).unwrap();
+                let decode_params = vec![StdlibValue::String(s)];
+                let decode_result = crypto.base64_decode(&decode_params).unwrap();
 
-                match 解码结果 {
-                    StdlibValue::String(原文) => {
-                        assert_eq!(原文, "hello world");
+                match decode_result {
+                    StdlibValue::String(orig_text) => {
+                        assert_eq!(orig_text, "hello world");
                     }
                     _ => panic!("期望字符串结果"),
                 }
@@ -433,18 +435,18 @@ mod tests {
 
     #[test]
     fn test_hmac_sha256() {
-        let 加密 = CryptoModule::new();
-        let 参数 = vec![
+        let crypto = CryptoModule::new();
+        let params = vec![
             StdlibValue::String("message".to_string()),
             StdlibValue::String("secret-key".to_string()),
         ];
-        let 结果 = 加密.hmac_sha256(&参数).unwrap();
+        let result = crypto.hmac_sha256(&params).unwrap();
 
-        match 结果 {
-            StdlibValue::String(哈希值) => {
+        match result {
+            StdlibValue::String(hash_val) => {
                 // 验证是否为有效的十六进制字符串（SHA256 = 64个十六进制字符）
-                assert_eq!(哈希值.len(), 64);
-                assert!(哈希值.chars().all(|c| c.is_ascii_hexdigit()));
+                assert_eq!(hash_val.len(), 64);
+                assert!(hash_val.chars().all(|c| c.is_ascii_hexdigit()));
             }
             _ => panic!("期望字符串结果"),
         }
@@ -461,15 +463,15 @@ mod tests {
 
     #[test]
     fn test_cjk_text_hash() {
-        let 加密 = CryptoModule::new();
-        let 参数 = vec![StdlibValue::String("你好世界".to_string())];
-        let 结果 = 加密.sha256_hash(&参数).unwrap();
+        let crypto = CryptoModule::new();
+        let params = vec![StdlibValue::String("你好世界".to_string())];
+        let result = crypto.sha256_hash(&params).unwrap();
 
-        match 结果 {
-            StdlibValue::String(哈希值) => {
+        match result {
+            StdlibValue::String(hash_val) => {
                 // 验证中文文本的哈希计算正确
-                assert_eq!(哈希值.len(), 64);
-                assert!(哈希值.chars().all(|c| c.is_ascii_hexdigit()));
+                assert_eq!(hash_val.len(), 64);
+                assert!(hash_val.chars().all(|c| c.is_ascii_hexdigit()));
             }
             _ => panic!("期望字符串结果"),
         }

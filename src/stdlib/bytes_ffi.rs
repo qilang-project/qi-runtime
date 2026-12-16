@@ -508,11 +508,11 @@ pub extern "C" fn qi_bytes_append_file(handle: i64, path_ptr: *const c_char) -> 
         }
     };
     use std::io::Write;
-    let 打开 = std::fs::OpenOptions::new()
+    let opened = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path);
-    match 打开 {
+    match opened {
         Ok(mut f) => match f.write_all(&data) {
             Ok(_) => data.len() as i64,
             Err(_) => -1,
