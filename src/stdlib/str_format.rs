@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::mem::MaybeUninit;
 use std::os::raw::c_char;
 
-use super::qi_str::{rc_cstr_build, rc_cstr_from_bytes};
+use super::qi_str::{rc_cstr_build, rc_cstr_from_bytes, rc_str_bytes};
 
 /// 段类型：字符串（value = 指针）
 pub const FMT_PART_STR: i64 = 0;
@@ -29,6 +29,8 @@ pub const FMT_PART_FLOAT: i64 = 2;
 /// 段类型：字符（value = Unicode 码点；非法码点输出 U+FFFD）。
 /// 编译器后端里 字符 就是 i64 码点，插值 / 打印 / 拼接字符时靠这一段按字符输出。
 pub const FMT_PART_CHAR: i64 = 3;
+/// 段类型：已知合法 UTF-8 且无内部 NUL 的 RC 字符串（value = data 指针，ptr-8 存精确字节长度）
+pub const FMT_PART_RC_STR: i64 = 4;
 
 /// 插值段 —— 编译器在栈上排成 `[N x {i64, i64}]` 传进来。
 /// 两个字段都用 i64，布局在 64 位与 wasm32 上一致（16 字节）。
@@ -39,18 +41,34 @@ pub struct FmtPart {
     pub value: i64,
 }
 
+/// 两位数查找表：每次除以 100 写两位，把十进制格式化除法次数减半。
+const DIGITS_200: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 /// i64 的十进制表示，写进 `buf` 尾部并返回那一段（与 `i64::to_string` 同）。
-#[inline]
+#[inline(always)]
 pub fn format_i64(v: i64, buf: &mut [u8; 20]) -> &[u8] {
     let mut n = v.unsigned_abs();
     let mut i = buf.len();
-    loop {
+    while n >= 100 {
+        let rem = ((n % 100) as usize) * 2;
+        n /= 100;
+        i -= 2;
+        buf[i] = DIGITS_200[rem];
+        buf[i + 1] = DIGITS_200[rem + 1];
+    }
+    if n >= 10 {
+        let rem = (n as usize) * 2;
+        i -= 2;
+        buf[i] = DIGITS_200[rem];
+        buf[i + 1] = DIGITS_200[rem + 1];
+    } else {
         i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        buf[i] = b'0' + n as u8;
     }
     if v < 0 {
         i -= 1;
@@ -188,6 +206,25 @@ pub unsafe extern "C" fn qi_string_format_parts(parts: *const FmtPart, n: i64) -
     }
     let parts = std::slice::from_raw_parts(parts, n as usize);
 
+    // 极高频快路径：`"前缀${整数}"`（两段：已知 RC 字面量 + 整数）与单整数 `"${整数}"`。
+    // 跳过 Scratch<256>、Piece 表、strlen 与 UTF-8 复检，一次查表 + 一次池化分配直出。
+    if parts.len() == 2 && parts[0].kind == FMT_PART_RC_STR && parts[1].kind == FMT_PART_INT {
+        let prefix = rc_str_bytes(parts[0].value as usize as *const c_char);
+        let mut num_buf = [0u8; 20];
+        let num = format_i64(parts[1].value, &mut num_buf);
+        let plen = prefix.len();
+        let nlen = num.len();
+        return rc_cstr_build(plen + nlen, |dst| {
+            std::ptr::copy_nonoverlapping(prefix.as_ptr(), dst, plen);
+            std::ptr::copy_nonoverlapping(num.as_ptr(), dst.add(plen), nlen);
+        });
+    }
+    if parts.len() == 1 && parts[0].kind == FMT_PART_INT {
+        let mut num_buf = [0u8; 20];
+        let num = format_i64(parts[0].value, &mut num_buf);
+        return rc_cstr_from_bytes(num);
+    }
+
     let mut inline_pieces = [const { MaybeUninit::<Piece>::uninit() }; INLINE_PIECES];
     let mut heap_pieces: Vec<MaybeUninit<Piece>> = Vec::new();
     let pieces: &mut [MaybeUninit<Piece>] = if parts.len() <= INLINE_PIECES {
@@ -201,6 +238,10 @@ pub unsafe extern "C" fn qi_string_format_parts(parts: *const FmtPart, n: i64) -
     let mut total = 0usize;
     for (part, slot) in parts.iter().zip(pieces.iter_mut()) {
         let piece = match part.kind {
+            FMT_PART_RC_STR => {
+                let b = rc_str_bytes(part.value as usize as *const c_char);
+                Piece::Borrowed(b.as_ptr(), b.len())
+            }
             FMT_PART_STR => match cstr_utf8(part.value as usize as *const c_char) {
                 Some(b) => Piece::Borrowed(b.as_ptr(), b.len()),
                 None => return std::ptr::null_mut(),

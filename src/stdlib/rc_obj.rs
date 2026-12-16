@@ -36,7 +36,7 @@
 #![allow(non_snake_case)]
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
 use super::closure_ffi::QI_CLO_MAGIC;
 use super::dict_ffi::QI_DICT_MAGIC;
@@ -51,6 +51,9 @@ static LIVE_OBJS: AtomicI64 = AtomicI64::new(0);
 static LIVE_STRS: AtomicI64 = AtomicI64::new(0);
 static LIVE_CLOS: AtomicI64 = AtomicI64::new(0);
 
+/// 诊断计数开关状态：0 = 未初始化，1 = 关闭（生产默认零原子开销），2 = 开启（QI_RC_REPORT=1 或测试）。
+static RC_DIAG_STATE: AtomicU8 = AtomicU8::new(if cfg!(test) { 2 } else { 0 });
+
 extern "C" fn rc_report_at_exit() {
     eprintln!(
         "[qi-rc] 活跃对象={} 活跃字符串={} 活跃闭包={}",
@@ -60,48 +63,75 @@ extern "C" fn rc_report_at_exit() {
     );
 }
 
-/// 首次分配时注册 atexit 报告（仅当 QI_RC_REPORT=1）。
-fn maybe_register_report() {
-    use std::sync::OnceLock;
-    static REGISTERED: OnceLock<()> = OnceLock::new();
-    REGISTERED.get_or_init(|| {
-        if std::env::var("QI_RC_REPORT")
-            .map(|v| v == "1")
-            .unwrap_or(false)
+#[cold]
+#[inline(never)]
+fn init_rc_diag() -> bool {
+    let enabled = std::env::var_os("QI_RC_REPORT")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if enabled {
+        if RC_DIAG_STATE
+            .compare_exchange(0, 2, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
         {
             unsafe {
                 libc::atexit(rc_report_at_exit);
             }
         }
-    });
+        true
+    } else {
+        let _ = RC_DIAG_STATE.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
+        RC_DIAG_STATE.load(Ordering::Relaxed) == 2
+    }
 }
 
-#[inline]
+#[inline(always)]
+fn rc_diag_enabled() -> bool {
+    let s = RC_DIAG_STATE.load(Ordering::Relaxed);
+    if s == 1 {
+        false
+    } else if s == 2 {
+        true
+    } else {
+        init_rc_diag()
+    }
+}
+
+#[inline(always)]
 pub(crate) fn diag_obj_alloc() {
-    maybe_register_report();
-    LIVE_OBJS.fetch_add(1, Ordering::Relaxed);
+    if rc_diag_enabled() {
+        LIVE_OBJS.fetch_add(1, Ordering::Relaxed);
+    }
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn diag_obj_free() {
-    LIVE_OBJS.fetch_sub(1, Ordering::Relaxed);
+    if rc_diag_enabled() {
+        LIVE_OBJS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn diag_str_alloc() {
-    maybe_register_report();
-    LIVE_STRS.fetch_add(1, Ordering::Relaxed);
+    if rc_diag_enabled() {
+        LIVE_STRS.fetch_add(1, Ordering::Relaxed);
+    }
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn diag_str_free() {
-    LIVE_STRS.fetch_sub(1, Ordering::Relaxed);
+    if rc_diag_enabled() {
+        LIVE_STRS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn diag_clo_alloc() {
-    maybe_register_report();
-    LIVE_CLOS.fetch_add(1, Ordering::Relaxed);
+    if rc_diag_enabled() {
+        LIVE_CLOS.fetch_add(1, Ordering::Relaxed);
+    }
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn diag_clo_free() {
-    LIVE_CLOS.fetch_sub(1, Ordering::Relaxed);
+    if rc_diag_enabled() {
+        LIVE_CLOS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// 测试 / 诊断用：读当前活跃计数 (对象, 字符串, 闭包)。
@@ -192,11 +222,11 @@ pub(crate) unsafe fn obj_retain_raw(data: *const u8) {
 /// 同 [`obj_retain_raw`]。
 pub(crate) unsafe fn obj_release_shallow(data: *const u8) {
     let h = header_of(data);
-    if (*h).refcount.load(Ordering::Relaxed) >= IMMORTAL_RC {
+    let rc = (*h).refcount.load(Ordering::Acquire);
+    if rc >= IMMORTAL_RC {
         return;
     }
-    let prev = (*h).refcount.fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
+    if rc == 1 || (*h).refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
         let size = (*h).size as usize;
         dealloc(h as *mut u8, obj_layout(size));
         diag_obj_free();
@@ -260,9 +290,9 @@ pub extern "C" fn qi_obj_dec(p: *const u8) -> i64 {
         let magic = *(p.sub(HEADER_SIZE) as *const u64);
         if magic == QI_OBJ_MAGIC {
             let h = header_of(p);
-            let cur = (*h).refcount.load(Ordering::Relaxed);
-            if cur >= IMMORTAL_RC {
-                return cur; // ≠1：调用方不会释放
+            let cur = (*h).refcount.load(Ordering::Acquire);
+            if cur >= IMMORTAL_RC || cur == 1 {
+                return cur; // immortal ≠1 不释放；cur==1 唯一持有者免原子 RMW，直接交由调用方释放
             }
             (*h).refcount.fetch_sub(1, Ordering::AcqRel)
         } else if magic == QI_STR_MAGIC {

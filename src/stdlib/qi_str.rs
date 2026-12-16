@@ -32,6 +32,7 @@
 #![allow(non_snake_case)]
 
 use std::alloc::{alloc, dealloc, Layout};
+use std::cell::UnsafeCell;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -82,10 +83,143 @@ unsafe fn header_of_mut(base: *const u8) -> *mut BufHeader {
     base.sub(HEADER_SIZE) as *mut BufHeader
 }
 
+/// 短字符串线程本地池上限：24B header + 39B 数据 + 1B NUL = 64B（整条缓存行）。
+/// 所有 `1 <= capacity <= POOL_MAX_CAP` 的 RC 串一律按 POOL_LAYOUT 分配/回收，
+/// 跨线程释放也能安全归还至释放线程本地池；线程退出时 Drop 统一释放，零泄漏。
+const POOL_MAX_CAP: usize = 39;
+const POOL_SLOT_SIZE: usize = HEADER_SIZE + POOL_MAX_CAP + 1; // 64
+const POOL_MAX_CACHED: usize = 256;
+
+const _: () = assert!(POOL_SLOT_SIZE == 64);
+
+#[inline(always)]
+fn pool_layout() -> Layout {
+    // SAFETY: 64 > 0 且 8 是 2 的幂且 64 % 8 == 0
+    unsafe { Layout::from_size_align_unchecked(POOL_SLOT_SIZE, 8) }
+}
+
+struct StrPool {
+    len: usize,
+    slots: [*mut u8; POOL_MAX_CACHED],
+}
+
+impl StrPool {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            slots: [std::ptr::null_mut(); POOL_MAX_CACHED],
+        }
+    }
+}
+
+impl Drop for StrPool {
+    fn drop(&mut self) {
+        let layout = pool_layout();
+        for i in 0..self.len {
+            unsafe {
+                dealloc(self.slots[i], layout);
+            }
+        }
+        self.len = 0;
+    }
+}
+
+thread_local! {
+    static STR_POOL: UnsafeCell<StrPool> = const { UnsafeCell::new(StrPool::new()) };
+}
+
+#[inline(always)]
 fn buffer_layout(capacity: usize) -> Layout {
-    // +1 尾部 NUL：让 QiStr.ptr 永远是合法 C 字符串，可直接传给 c_char FFI
-    // （strlen/CStr::from_ptr 安全，不越界）。capacity（header 内）仍是真实字节数。
-    Layout::from_size_align(HEADER_SIZE + capacity + 1, 8).expect("invalid layout")
+    if capacity <= POOL_MAX_CAP {
+        pool_layout()
+    } else {
+        // +1 尾部 NUL：让 QiStr.ptr 永远是合法 C 字符串，可直接传给 c_char FFI
+        // （strlen/CStr::from_ptr 安全，不越界）。capacity（header 内）仍是真实字节数。
+        Layout::from_size_align(HEADER_SIZE + capacity + 1, 8).expect("invalid layout")
+    }
+}
+
+#[inline(always)]
+unsafe fn alloc_str_raw(capacity: usize) -> *mut u8 {
+    if capacity <= POOL_MAX_CAP {
+        // SAFETY: alloc_str_raw 不重入 STR_POOL，仅做单线程固定数组 pop，无别名可变借用。
+        let cached = STR_POOL
+            .try_with(|cell| {
+                let pool = &mut *cell.get();
+                if pool.len > 0 {
+                    pool.len -= 1;
+                    Some(pool.slots[pool.len])
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(raw) = cached {
+            return raw;
+        }
+    }
+    let layout = buffer_layout(capacity);
+    let raw = alloc(layout);
+    if raw.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    raw
+}
+
+#[inline(always)]
+unsafe fn dealloc_str_raw(raw: *mut u8, capacity: usize) {
+    if capacity <= POOL_MAX_CAP {
+        // SAFETY: dealloc_str_raw 不重入 STR_POOL，仅做单线程固定数组 push，无别名可变借用。
+        let pushed = STR_POOL
+            .try_with(|cell| {
+                let pool = &mut *cell.get();
+                if pool.len < POOL_MAX_CACHED {
+                    pool.slots[pool.len] = raw;
+                    pool.len += 1;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if pushed {
+            return;
+        }
+    }
+    dealloc(raw, buffer_layout(capacity));
+}
+
+/// 已知合法 UTF-8 RC 串指针 → O(1) 读取 header 中的字节长度并返回字节切片。
+///
+/// # Safety
+/// `p` 必须指向以 24 字节 `BufHeader`（`QI_STR_MAGIC`）打头的有效 RC 串（含编译器不朽字面量）。
+#[inline(always)]
+pub(crate) unsafe fn rc_str_bytes<'a>(p: *const c_char) -> &'a [u8] {
+    if p.is_null() {
+        return &[];
+    }
+    let h = header_of(p as *const u8);
+    let len = (*h).capacity.max(0) as usize;
+    std::slice::from_raw_parts(p as *const u8, len)
+}
+
+/// 已知合法 UTF-8 RC 串指针 → O(1) 借用为 `&str`；若 magic 不符则安全退回 `CStr`。
+///
+/// # Safety
+/// `p` 必须为 null 或可读的 RC 串（`p - 24` 可读）。
+#[inline(always)]
+pub(crate) unsafe fn rc_cstr_as_str<'a>(p: *const c_char) -> &'a str {
+    if p.is_null() {
+        return "";
+    }
+    let h = header_of(p as *const u8);
+    if (*h).magic == QI_STR_MAGIC {
+        let len = (*h).capacity.max(0) as usize;
+        let bytes = std::slice::from_raw_parts(p as *const u8, len);
+        return std::str::from_utf8_unchecked(bytes);
+    }
+    CStr::from_ptr(p).to_str().unwrap_or("")
 }
 
 /// 分配一个 owned buffer，写入 data 内容，返回 QiStr (refcount = 1)
@@ -96,12 +230,8 @@ pub fn alloc_owned(data: &[u8]) -> QiStr {
     if data.is_empty() {
         return EMPTY;
     }
-    let layout = buffer_layout(data.len());
     unsafe {
-        let raw = alloc(layout);
-        if raw.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
+        let raw = alloc_str_raw(data.len());
         // 写 header
         (raw as *mut BufHeader).write(BufHeader {
             magic: QI_STR_MAGIC,
@@ -193,17 +323,30 @@ unsafe fn release_base(base: *const u8) {
         warn_non_rc_pointer_once();
         return;
     }
-    if (*header).refcount.load(Ordering::Relaxed) >= IMMORTAL_RC {
+    let rc = (*header).refcount.load(Ordering::Acquire);
+    if rc >= IMMORTAL_RC {
         return;
     }
-    let prev = (*header).refcount.fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
-        // 最后一个引用，释放
+    // 唯一持有者快路径：若 Acquire 读到 rc == 1，说明本线程已是最后且唯一的强引用持有者
+    // （不存在弱引用），直接回收缓冲，彻底省掉一次原子 RMW（fetch_sub）。
+    if rc == 1 || (*header).refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
         let cap = (*header).capacity as usize;
-        let layout = buffer_layout(cap);
-        dealloc(header as *mut u8, layout);
+        dealloc_str_raw(header as *mut u8, cap);
         super::rc_obj::diag_str_free();
     }
+}
+
+/// 编译器内联 ARC 专用冷路径：调用方已在 IR 层确认 `s` 非 null、magic == QI_STR_MAGIC，
+/// 且当前线程已是唯一持有者（rc == 1 或刚从 1 减到 0），直接归还线程本地池或释放。
+///
+/// # Safety
+/// `s` 必须是指向合法且已唯一拥有的 RC 字符串 data 指针。
+#[no_mangle]
+pub unsafe extern "C" fn qi_string_free_unique(s: *mut c_char) {
+    let header = header_of_mut(s as *const u8);
+    let cap = (*header).capacity as usize;
+    dealloc_str_raw(header as *mut u8, cap);
+    super::rc_obj::diag_str_free();
 }
 
 /// 借引用：refcount++（如果 owned 且非 immortal），返回新的 QiStr 实例（共享同一 buffer）
@@ -277,11 +420,7 @@ pub unsafe fn rc_cstr_build(len: usize, fill: impl FnOnce(*mut u8)) -> *mut c_ch
     if len == 0 {
         return RC_CSTR_EMPTY.data.as_ptr() as *mut c_char;
     }
-    let layout = buffer_layout(len);
-    let raw = alloc(layout);
-    if raw.is_null() {
-        std::alloc::handle_alloc_error(layout);
-    }
+    let raw = alloc_str_raw(len);
     (raw as *mut BufHeader).write(BufHeader {
         magic: QI_STR_MAGIC,
         refcount: AtomicI64::new(1),

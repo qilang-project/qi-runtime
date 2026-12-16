@@ -11,12 +11,15 @@
 #![allow(non_snake_case)]
 
 use ahash::RandomState;
+use hashbrown::hash_map::RawEntryMut;
 use hashbrown::HashMap;
+use std::borrow::Borrow;
 use std::ffi::{c_void, CStr};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use super::qi_str::{rc_cstr_from_str, IMMORTAL_RC, QI_STR_MAGIC};
+use super::qi_str::{rc_cstr_as_str, rc_cstr_from_str, IMMORTAL_RC, QI_STR_MAGIC};
 use super::rc_obj::{
     diag_obj_alloc, diag_obj_free, qi_obj_alloc, qi_obj_retain, qi_rc_release_any,
 };
@@ -58,8 +61,68 @@ fn immortal_empty_str_ptr() -> *const u8 {
 
 type ValDtor = extern "C" fn(*mut u8);
 
+/// 短键内联上限（字节）：15 字节 + 1 字节长度 = 16，枚举整体 24 字节，与 String 同大。
+/// ≤15 字节的字符串键（如 `"k123456"` / 字段名 / JSON 键）零堆分配、零指针跳转。
+const INLINE_KEY_CAP: usize = 15;
+
+enum DictKey {
+    Inline { len: u8, buf: [u8; INLINE_KEY_CAP] },
+    Heap(Box<str>),
+}
+
+impl DictKey {
+    #[inline(always)]
+    fn as_str(&self) -> &str {
+        match self {
+            DictKey::Inline { len, buf } => unsafe {
+                std::str::from_utf8_unchecked(buf.get_unchecked(..*len as usize))
+            },
+            DictKey::Heap(s) => s,
+        }
+    }
+}
+
+impl From<&str> for DictKey {
+    #[inline(always)]
+    fn from(s: &str) -> Self {
+        if s.len() <= INLINE_KEY_CAP {
+            let mut buf = [0u8; INLINE_KEY_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            DictKey::Inline {
+                len: s.len() as u8,
+                buf,
+            }
+        } else {
+            DictKey::Heap(s.into())
+        }
+    }
+}
+
+impl PartialEq for DictKey {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for DictKey {}
+
+impl Hash for DictKey {
+    #[inline(always)]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state)
+    }
+}
+
+impl Borrow<str> for DictKey {
+    #[inline(always)]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 enum DictStorage {
-    Str(HashMap<String, i64, RandomState>),
+    Str(HashMap<DictKey, i64, RandomState>),
     Int(HashMap<i64, i64, RandomState>),
 }
 
@@ -150,13 +213,35 @@ unsafe fn alloc_of(data: *const u8) -> *const QiDictAlloc {
     data.sub(HEADER_SIZE) as *const QiDictAlloc
 }
 
-#[inline]
+#[inline(always)]
 unsafe fn read_key_str<'a>(key: i64) -> &'a str {
     let ptr = key as usize as *const c_char;
     if ptr.is_null() {
         return "";
     }
     CStr::from_ptr(ptr).to_str().unwrap_or("")
+}
+
+#[inline(always)]
+unsafe fn read_key_rc_str<'a>(key: i64) -> &'a str {
+    let ptr = key as usize as *const c_char;
+    rc_cstr_as_str(ptr)
+}
+
+#[inline(always)]
+fn dict_set_str(map: &mut HashMap<DictKey, i64, RandomState>, k: &str, val: i64) -> Option<i64> {
+    let hash = BuildHasher::hash_one(map.hasher(), k);
+    match map.raw_entry_mut().from_key_hashed_nocheck(hash, k) {
+        RawEntryMut::Occupied(mut e) => {
+            let prev = *e.get();
+            *e.get_mut() = val;
+            Some(prev)
+        }
+        RawEntryMut::Vacant(e) => {
+            e.insert_hashed_nocheck(hash, DictKey::from(k), val);
+            None
+        }
+    }
 }
 
 /// 内部 retain（调用方已验过 QI_DICT_MAGIC）。
@@ -178,11 +263,11 @@ pub(crate) unsafe fn dict_retain_raw(data: *const u8) {
 pub(crate) unsafe fn dict_release_raw(data: *const u8) {
     let raw = alloc_of_mut(data as *mut u8);
     let h = &(*raw).header;
-    if h.refcount.load(Ordering::Relaxed) >= IMMORTAL_RC {
+    let rc = h.refcount.load(Ordering::Acquire);
+    if rc >= IMMORTAL_RC {
         return;
     }
-    let prev = h.refcount.fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
+    if rc == 1 || h.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
         drop(Box::from_raw(raw));
         diag_obj_free();
     }
@@ -263,16 +348,27 @@ pub extern "C" fn qi_dict_set(p: *mut u8, key: i64, val: i64) {
         let dict = &mut *(p as *mut QiDict);
         dict.retain_val(val);
         let old = match &mut dict.storage {
-            DictStorage::Str(map) => {
-                let k = read_key_str(key);
-                if let Some(slot) = map.get_mut(k) {
-                    let prev = *slot;
-                    *slot = val;
-                    Some(prev)
-                } else {
-                    map.insert(k.to_owned(), val)
-                }
-            }
+            DictStorage::Str(map) => dict_set_str(map, read_key_str(key), val),
+            DictStorage::Int(map) => map.insert(key, val),
+        };
+        if let Some(prev) = old {
+            dict.release_val(prev);
+        }
+    }
+}
+
+/// RC 字符串键专用写入快路径（编译器 ARC 模式调用）：O(1) 读 header 长度免 strlen/UTF-8 复检 +
+/// 单次哈希 + ≤15B 短键内联。
+#[no_mangle]
+pub extern "C" fn qi_dict_set_rc_str(p: *mut u8, key: i64, val: i64) {
+    if p.is_null() {
+        return;
+    }
+    unsafe {
+        let dict = &mut *(p as *mut QiDict);
+        dict.retain_val(val);
+        let old = match &mut dict.storage {
+            DictStorage::Str(map) => dict_set_str(map, read_key_rc_str(key), val),
             DictStorage::Int(map) => map.insert(key, val),
         };
         if let Some(prev) = old {
@@ -296,10 +392,39 @@ pub extern "C" fn qi_dict_get(p: *const u8, key: i64, default_val: i64) -> i64 {
     }
 }
 
+/// RC 字符串键专用读取快路径（编译器 ARC 模式调用）。
+#[no_mangle]
+pub extern "C" fn qi_dict_get_rc_str(p: *const u8, key: i64, default_val: i64) -> i64 {
+    if p.is_null() {
+        return default_val;
+    }
+    unsafe {
+        let dict = &*(p as *const QiDict);
+        match &dict.storage {
+            DictStorage::Str(map) => map
+                .get(read_key_rc_str(key))
+                .copied()
+                .unwrap_or(default_val),
+            DictStorage::Int(map) => map.get(&key).copied().unwrap_or(default_val),
+        }
+    }
+}
+
 /// 按键取字符串值；缺键返回不朽空串 `""`（BORROWED，永不为 null）。
 #[no_mangle]
 pub extern "C" fn qi_dict_get_str(p: *const u8, key: i64) -> *const u8 {
     let v = qi_dict_get(p, key, 0);
+    if v == 0 {
+        immortal_empty_str_ptr()
+    } else {
+        v as usize as *const u8
+    }
+}
+
+/// RC 字符串键专用字符串值读取快路径。
+#[no_mangle]
+pub extern "C" fn qi_dict_get_str_rc_str(p: *const u8, key: i64) -> *const u8 {
+    let v = qi_dict_get_rc_str(p, key, 0);
     if v == 0 {
         immortal_empty_str_ptr()
     } else {
@@ -385,7 +510,7 @@ pub extern "C" fn qi_dict_keys(p: *const u8) -> *mut u8 {
             match &dict.storage {
                 DictStorage::Str(map) => {
                     for (i, k) in map.keys().enumerate() {
-                        let s = rc_cstr_from_str(k);
+                        let s = rc_cstr_from_str(k.as_str());
                         *slots.add(i + 1) = s as usize as i64;
                     }
                 }
