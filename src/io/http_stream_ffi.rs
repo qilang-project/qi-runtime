@@ -80,7 +80,7 @@ enum Chunk {
     Err_(String),
 }
 
-struct stream {
+struct HttpStream {
     status: i64,
     headers: String,
     receiver: crossbeam::channel::Receiver<Chunk>,
@@ -95,13 +95,13 @@ struct stream {
     finished: Mutex<bool>,
 }
 
-static STREAMS: OnceLock<Mutex<HashMap<i64, Arc<stream>>>> = OnceLock::new();
+static STREAMS: OnceLock<Mutex<HashMap<i64, Arc<HttpStream>>>> = OnceLock::new();
 
-fn pool() -> &'static Mutex<HashMap<i64, Arc<stream>>> {
+fn pool() -> &'static Mutex<HashMap<i64, Arc<HttpStream>>> {
     STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn get_stream(handle: i64) -> Option<Arc<stream>> {
+fn get_stream(handle: i64) -> Option<Arc<HttpStream>> {
     pool().lock().ok()?.get(&handle).cloned()
 }
 
@@ -119,15 +119,15 @@ fn empty_cstr() -> *mut c_char {
     rc_cstr_from_string(String::new())
 }
 
-fn set_state(stream: &stream, 状态: i64) {
+fn set_state(stream: &HttpStream, state: i64) {
     if let Ok(mut s) = stream.last_state.lock() {
-        *s = 状态;
+        *s = state;
     }
 }
 
-fn set_error(stream: &stream, 消息: String) {
+fn set_error(stream: &HttpStream, message: String) {
     if let Ok(mut e) = stream.error_msg.lock() {
-        *e = 消息;
+        *e = message;
     }
     set_state(stream, STATE_ERROR);
 }
@@ -275,7 +275,7 @@ pub(crate) fn register_response(response: reqwest::blocking::Response) -> i64 {
     });
 
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let stream = Arc::new(stream {
+    let stream = Arc::new(HttpStream {
         status,
         headers,
         receiver,
@@ -399,7 +399,7 @@ pub extern "C" fn qi_http_stream_read(handle: i64, timeout_ms: i64) -> *mut c_ch
 }
 
 /// 从通道recv_chunk。顺带把 last_state 记好（超时 / 结束 / 出错）。
-fn recv_chunk(stream: &stream, timeout_ms: i64) -> Option<Vec<u8>> {
+fn recv_chunk(stream: &HttpStream, timeout_ms: i64) -> Option<Vec<u8>> {
     // 已经判定结束的流不要再去 recv —— 通道断开后 recv_timeout 立刻返回
     // Disconnected，会被当成又一次「结束」没问题，但白等一轮没意义，
     // 更重要的是保证反复问的答案稳定。

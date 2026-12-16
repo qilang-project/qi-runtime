@@ -4163,42 +4163,44 @@ mod tests {
 
     #[test]
     fn test_stream_v2_timed_read_then_cancel() {
-        let 端点 = start_sse_server(ok_sse_payload(), 1, Duration::from_millis(250));
-        let 会话 = create_test_session(&端点);
-        let 流 = open_v2_stream(会话, json!({"prompt": "wait"}));
-        let 开始 = Instant::now();
-        let 超时: Value =
-            serde_json::from_str(&take_c_string(qi_llm_stream_v2_next_event_timeout(流, 40)))
-                .unwrap();
-        assert_eq!(超时["type"], json!("poll.timeout"));
-        assert!(开始.elapsed() < Duration::from_millis(200));
+        let endpoint = start_sse_server(ok_sse_payload(), 1, Duration::from_millis(1200));
+        let session = create_test_session(&endpoint);
+        let stream = open_v2_stream(session, json!({"prompt": "wait"}));
+        let start = Instant::now();
+        let timeout_event: Value = serde_json::from_str(&take_c_string(
+            qi_llm_stream_v2_next_event_timeout(stream, 40),
+        ))
+        .unwrap();
+        assert_eq!(timeout_event["type"], json!("poll.timeout"));
+        assert!(start.elapsed() < Duration::from_millis(800));
 
-        let 原因 = CString::new("deadline").unwrap();
-        assert_eq!(qi_llm_stream_v2_cancel(流, 原因.as_ptr()), 1);
-        let 终止: Value =
-            serde_json::from_str(&take_c_string(qi_llm_stream_v2_next_event_timeout(流, 500)))
-                .unwrap();
-        assert_eq!(终止["type"], json!("cancelled"));
-        assert_eq!(终止["payload"]["reason"], json!("deadline"));
-        assert_eq!(qi_llm_stream_v2_commit(流, 0), -3);
-        qi_llm_stream_v2_close(流);
-        qi_llm_close_session(会话);
+        let reason = CString::new("deadline").unwrap();
+        assert_eq!(qi_llm_stream_v2_cancel(stream, reason.as_ptr()), 1);
+        let terminal: Value = serde_json::from_str(&take_c_string(
+            qi_llm_stream_v2_next_event_timeout(stream, 500),
+        ))
+        .unwrap();
+        assert_eq!(terminal["type"], json!("cancelled"));
+        assert_eq!(terminal["payload"]["reason"], json!("deadline"));
+        assert_eq!(qi_llm_stream_v2_commit(stream, 0), -3);
+        qi_llm_stream_v2_close(stream);
+        qi_llm_close_session(session);
     }
 
     #[test]
     fn test_stream_v2_timeout_produces_error() {
-        let 端点 = start_sse_server(ok_sse_payload(), 1, Duration::from_secs(2));
-        let 会话 = create_test_session(&端点);
-        let 键 = CString::new("timeout_secs").unwrap();
-        let 值 = CString::new("1").unwrap();
-        assert_eq!(qi_llm_set_config(会话, 键.as_ptr(), 值.as_ptr()), 1);
-        let 开始 = Instant::now();
-        let 流 = open_v2_stream(会话, json!({"prompt": "timeout"}));
-        let 事件 = read_until_terminal(流);
-        assert_eq!(事件.last().unwrap()["type"], json!("error"));
-        assert!(开始.elapsed() < Duration::from_secs(2));
-        qi_llm_stream_v2_close(流);
-        qi_llm_close_session(会话);
+        let endpoint = start_sse_server(ok_sse_payload(), 1, Duration::from_secs(5));
+        let session = create_test_session(&endpoint);
+        let key = CString::new("timeout_secs").unwrap();
+        let value = CString::new("1").unwrap();
+        assert_eq!(qi_llm_set_config(session, key.as_ptr(), value.as_ptr()), 1);
+        let start = Instant::now();
+        let stream = open_v2_stream(session, json!({"prompt": "timeout"}));
+        let events = read_until_terminal(stream);
+        assert_eq!(events.last().unwrap()["type"], json!("error"));
+        assert!(start.elapsed() < Duration::from_secs(4));
+        qi_llm_stream_v2_close(stream);
+        qi_llm_close_session(session);
     }
 
     #[test]

@@ -452,11 +452,11 @@ mod tests {
 
     #[test]
     fn test_crypto_module_create() {
-        let 加密 = CryptoModule::new();
-        assert_eq!(加密.EncodingFormat, EncodingFormat::Hex);
+        let crypto = CryptoModule::new();
+        assert_eq!(crypto.encoding_format, EncodingFormat::Hex);
 
-        let 加密_base64 = CryptoModule::with_encoding(EncodingFormat::Base64);
-        assert_eq!(加密_base64.EncodingFormat, EncodingFormat::Base64);
+        let crypto_base64 = CryptoModule::with_encoding(EncodingFormat::Base64);
+        assert_eq!(crypto_base64.encoding_format, EncodingFormat::Base64);
     }
 
     #[test]
