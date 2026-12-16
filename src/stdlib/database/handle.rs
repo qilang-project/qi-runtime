@@ -78,7 +78,9 @@ impl 连接句柄 {
         }
     }
 
-    fn 执行参数(&self, sql: &str, 参数: &[参数值]) -> Result<(usize, i64), 数据库错误> {
+    fn 执行参数(
+        &self, sql: &str, 参数: &[参数值]
+    ) -> Result<(usize, i64), 数据库错误> {
         match self {
             连接句柄::单连接(状态) => {
                 let mut 状态 = 状态.lock().unwrap();

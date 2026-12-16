@@ -88,7 +88,9 @@ fn 拆池参数(连接串: &str) -> (String, 池配置) {
 /// 只有网络后端进池。判据与 `后端::打开` 的 scheme 分发保持一致。
 fn 是网络连接串(连接串: &str) -> bool {
     let 小写 = 连接串.to_ascii_lowercase();
-    小写.starts_with("postgres://") || 小写.starts_with("postgresql://") || 小写.starts_with("mysql://")
+    小写.starts_with("postgres://")
+        || 小写.starts_with("postgresql://")
+        || 小写.starts_with("mysql://")
 }
 
 /// r2d2 的连接管理器。建连接就是走原来那条 `后端::打开`，所以池化没有引入
@@ -153,7 +155,9 @@ impl 网络池 {
             // 借出前探活：服务端重启 / idle timeout 之后池里会留僵尸连接，
             // 不探活就是把「连接已关闭」直接甩给业务。
             .test_on_check_out(true)
-            .build(后端管理器 { 连接串: 干净串 })
+            .build(后端管理器 {
+                连接串: 干净串
+            })
             .map_err(|错误| 数据库错误::新(format!("连接池初始化失败: {错误}")))?;
 
         Ok(网络池 {
@@ -220,9 +224,7 @@ impl 网络池 {
     }
 
     fn 执行参数(
-        &self,
-        sql: &str,
-        参数: &[参数值],
+        &self, sql: &str, 参数: &[参数值]
     ) -> Result<(usize, i64), 数据库错误> {
         self.拒绝连接级事务()?;
         let mut 连接 = self.借出()?;

@@ -18,18 +18,18 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::sync::{Arc, Mutex};
 
-include!("database/后端.rs");
+include!("database/backend.rs");
 
 #[cfg(feature = "db-postgres")]
-include!("database/后端_pg.rs");
+include!("database/backend_pg.rs");
 
 #[cfg(feature = "db-mysql")]
-include!("database/后端_mysql.rs");
+include!("database/backend_mysql.rs");
 
 #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
-include!("database/连接池.rs");
+include!("database/pool.rs");
 
-include!("database/句柄.rs");
+include!("database/handle.rs");
 
 lazy_static::lazy_static! {
     static ref CONNECTIONS: Mutex<HashMap<i64, Arc<连接句柄>>> =
