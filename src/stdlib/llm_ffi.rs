@@ -163,7 +163,72 @@ impl LLM会话 {
         Ok(())
     }
 
-    /// 调用后记账：最近用量.total 累进 累计用量。
+    /// 从响应体提取 (cache_read, cache_write) token 数；缺失为 (0, 0)。
+    fn 提取缓存用量(&self, 响应体: &Value) -> (i64, i64) {
+        match self.提供商.as_str() {
+            "anthropic" => {
+                let u = 响应体.get("usage");
+                let 取 = |k: &str| {
+                    u.and_then(|u| u.get(k))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                };
+                (
+                    取("cache_read_input_tokens"),
+                    取("cache_creation_input_tokens"),
+                )
+            }
+            "gemini" => {
+                let r = 响应体
+                    .get("usageMetadata")
+                    .and_then(|u| u.get("cachedContentTokenCount"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                (r, 0)
+            }
+            _ => {
+                let u = 响应体.get("usage");
+                let r = u
+                    .and_then(|u| u.get("prompt_tokens_details"))
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| {
+                        u.and_then(|u| u.get("prompt_cache_hit_tokens"))
+                            .and_then(|v| v.as_i64())
+                    })
+                    .unwrap_or(0);
+                let w = u
+                    .and_then(|u| u.get("prompt_cache_miss_tokens"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                (r, w)
+            }
+        }
+    }
+
+    fn 记账响应(&mut self, 响应体: &Value) {
+        self.最近用量 = self.提取用量(响应体);
+        self.预算记账();
+        let (r, w) = self.提取缓存用量(响应体);
+        if r > 0 || w > 0 {
+            self.last_cache = (r, w);
+            self.cache_read_total += r;
+            self.cache_write_total += w;
+        }
+    }
+
+    /// 是否开启提示缓存断点（配置键 prompt_cache = "1" / "true" / "ephemeral" / "auto"）。
+    fn 提示缓存开(&self) -> bool {
+        matches!(
+            self.配置
+                .get("prompt_cache")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "ephemeral" | "auto")
+        )
+    }
+
+    /// 预算记账：最近用量.total 累进 累计用量。
     fn 预算记账(&mut self) {
         self.累计用量 += self.最近用量.2;
     }
@@ -355,7 +420,31 @@ impl LLM会话 {
     fn 构建Anthropic请求体(
         &self, 消息列表: Vec<Value>, 流式: bool, 使用工具: bool
     ) -> Value {
-        let (系统, 消息) = Self::转Anthropic消息(&消息列表);
+        let (系统, mut 消息) = Self::转Anthropic消息(&消息列表);
+        let 开缓存 = self.提示缓存开();
+        // 双断点提示缓存：
+        //   断点 1：system 块 + 工具表末尾（静默前缀，跨多轮复用）
+        //   断点 2：messages 末尾可标块（每轮仅增量 prefill 新增轮次）
+        if 开缓存 {
+            if let Some(最后) = 消息.last_mut() {
+                match 最后.get_mut("content") {
+                    Some(Value::String(s)) if !s.is_empty() => {
+                        let 文本 = s.clone();
+                        最后["content"] = json!([{
+                            "type": "text",
+                            "text": 文本,
+                            "cache_control": {"type": "ephemeral"}
+                        }]);
+                    }
+                    Some(Value::Array(arr)) => {
+                        if let Some(Value::Object(obj)) = arr.last_mut() {
+                            obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut 请求体 = json!({
             "model": self.模型,
             "max_tokens": self.配置.get("max_tokens")
@@ -368,14 +457,27 @@ impl LLM会话 {
         });
         if let Some(s) = 系统 {
             if !s.is_empty() {
-                请求体["system"] = json!(s);
+                if 开缓存 {
+                    请求体["system"] = json!([{
+                        "type": "text",
+                        "text": s,
+                        "cache_control": {"type": "ephemeral"}
+                    }]);
+                } else {
+                    请求体["system"] = json!(s);
+                }
             }
         }
         if 流式 {
             请求体["stream"] = json!(true);
         }
         if 使用工具 && !self.工具列表.is_empty() {
-            let 工具: Vec<Value> = self.工具列表.iter().map(Self::转Anthropic工具).collect();
+            let mut 工具: Vec<Value> = self.工具列表.iter().map(Self::转Anthropic工具).collect();
+            if 开缓存 {
+                if let Some(Value::Object(obj)) = 工具.last_mut() {
+                    obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                }
+            }
             请求体["tools"] = Value::Array(工具);
         }
         请求体
@@ -945,8 +1047,7 @@ impl LLM会话 {
         let 请求体 = self.构建请求体(提示, false, false);
         let 响应体 = self.请求响应(请求体)?;
 
-        self.最近用量 = self.提取用量(&响应体);
-        self.预算记账();
+        self.记账响应(&响应体);
         let 消息 = self.提取消息(&响应体)?;
         Self::提取文本(&消息)
     }
@@ -977,8 +1078,7 @@ impl LLM会话 {
                 请求体["n"] = json!(n);
                 let 响应体 = self.请求响应(请求体)?;
 
-                self.最近用量 = self.提取用量(&响应体);
-                self.预算记账();
+                self.记账响应(&响应体);
                 Self::提取全部候选(&响应体)
             }
         }
@@ -1020,8 +1120,7 @@ impl LLM会话 {
         let 请求体 = self.构建请求体带内容(Some(用户内容.clone()), false, false);
         let 响应体 = self.请求响应(请求体)?;
 
-        self.最近用量 = self.提取用量(&响应体);
-        self.预算记账();
+        self.记账响应(&响应体);
         let 消息 = self.提取消息(&响应体)?;
         let 文本 = Self::提取文本(&消息)?;
         Ok((用户内容, 文本))
@@ -1033,8 +1132,7 @@ impl LLM会话 {
         let 请求体 = self.构建请求体(提示, false, true);
         let 响应体 = self.请求响应(请求体)?;
 
-        self.最近用量 = self.提取用量(&响应体);
-        self.预算记账();
+        self.记账响应(&响应体);
         self.提取消息(&响应体)
     }
 
@@ -1044,8 +1142,7 @@ impl LLM会话 {
         let 请求体 = self.构建继续请求体(true);
         let 响应体 = self.请求响应(请求体)?;
 
-        self.最近用量 = self.提取用量(&响应体);
-        self.预算记账();
+        self.记账响应(&响应体);
         self.提取消息(&响应体)
     }
 }
@@ -4633,5 +4730,56 @@ mod tests {
         assert_eq!(v["累计缓存写"], 22);
         // 累计用量 的语义没被动过
         assert_eq!(v["累计用量"], 0);
+    }
+
+    #[test]
+    fn anthropic_prompt_cache_dual_breakpoints_and_auto_extraction() {
+        let mut s = 建会话("anthropic");
+        s.配置
+            .insert("system".into(), "You are a helpful agent.".into());
+        s.配置.insert("prompt_cache".into(), "1".into());
+        s.工具列表.push(json!({
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "ping",
+                "parameters": {"type": "object"}
+            }
+        }));
+        let body = s.构建请求体("hello", false, true);
+        // Breakpoint 1a: system block
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        // Breakpoint 1b: last tool
+        assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+        // Breakpoint 2: last message content block
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+
+        // Auto cache usage extraction on Anthropic
+        s.记账响应(&json!({
+            "usage": {
+                "input_tokens": 20,
+                "output_tokens": 10,
+                "cache_read_input_tokens": 180,
+                "cache_creation_input_tokens": 50
+            }
+        }));
+        assert_eq!(s.last_cache, (180, 50));
+        assert_eq!(s.cache_read_total, 180);
+        assert_eq!(s.cache_write_total, 50);
+
+        // OpenAI / DeepSeek auto cache extraction
+        let mut o = 建会话("openai");
+        o.记账响应(&json!({
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 80}
+            }
+        }));
+        assert_eq!(o.last_cache, (80, 0));
     }
 }
