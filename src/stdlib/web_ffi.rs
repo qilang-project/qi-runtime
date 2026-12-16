@@ -3,10 +3,13 @@
 //! Provides panic-safe helpers used by qi-web's `recover` middleware so a
 //! crashing handler returns a 500 response instead of taking down the goroutine.
 
-use std::collections::HashMap;
+use ahash::RandomState;
+use hashbrown::HashMap;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr};
-use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Call a Qi handler `fn(*const Ctx) -> *const Response` with panic isolation.
 /// Returns the handler's response pointer on success, or null on panic.
@@ -114,15 +117,27 @@ fn cstr_bytes<'a>(p: *const c_char) -> &'a [u8] {
 // 覆盖：同步 `处理连接` 与 M:N 异步服务两条路径（都走这里序列化）。TLS / HTTP2
 // 直连走 qi 端 `输出响应` 字符串路径（见 响应.qi 的回退处理），二进制经此受限。
 
-/// 快速判断 headers 是否含 sendfile 标记（case-insensitive）。热路径先过这一关，
-/// 无标记时零额外分配，老路径逐字节不变、性能零回退。
+/// 快速判断 headers 是否含 sendfile 标记（case-insensitive，仅检查行首）。
+/// 热路径单行 Content-Type 首字节即拒，零分配。
 #[inline]
 fn headers_have_sendfile(headers: &[u8]) -> bool {
-    const K: &[u8] = b"x-qi-sendfile";
+    const K: &[u8] = b"x-qi-sendfile:";
     if headers.len() < K.len() {
         return false;
     }
-    headers.windows(K.len()).any(|w| w.eq_ignore_ascii_case(K))
+    if headers[..K.len()].eq_ignore_ascii_case(K) {
+        return true;
+    }
+    let mut i = 0usize;
+    while let Some(rel) = headers[i..].iter().position(|&b| b == b'\n') {
+        let next = i + rel + 1;
+        if next + K.len() <= headers.len() && headers[next..next + K.len()].eq_ignore_ascii_case(K)
+        {
+            return true;
+        }
+        i = next;
+    }
+    false
 }
 
 // ── 缓存体：预构建 HTTP 响应零拷贝直发 ─────────────────────────────────
@@ -318,22 +333,33 @@ fn sendfile_path_ok(path: &[u8]) -> bool {
         && (path[2] == b'/' || path[2] == b'\\')
 }
 
-/// 组装一条 HTTP/1.1 响应到 Vec：状态行 + headers + [Connection] + Content-Length + body。
+/// 组装一条 HTTP/1.1 响应到调用方缓冲：状态行 + headers + [Connection] + Content-Length + body。
+/// 使用 200 OK 快路径与两位数查表 `format_i64`，完全绕开 `std::fmt`。
 #[inline]
-fn build_http_response(
+fn build_http_response_into(
+    out: &mut Vec<u8>,
     status_code: i64,
     status_text: &[u8],
     headers: &[u8],
     conn_header: Option<&[u8]>,
     body: &[u8],
-) -> Vec<u8> {
-    let cap = 48 + headers.len() + conn_header.map(|c| c.len() + 2).unwrap_or(0) + 32 + body.len();
-    let mut out: Vec<u8> = Vec::with_capacity(cap);
-    out.extend_from_slice(b"HTTP/1.1 ");
-    let _ = write!(out, "{}", status_code);
-    out.extend_from_slice(b" ");
-    out.extend_from_slice(status_text);
-    out.extend_from_slice(b"\r\n");
+) {
+    let needed =
+        48 + headers.len() + conn_header.map(|c| c.len() + 2).unwrap_or(0) + 32 + body.len();
+    out.reserve(needed);
+    if status_code == 200 && status_text == b"OK" {
+        out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+    } else {
+        out.extend_from_slice(b"HTTP/1.1 ");
+        let mut num_buf = [0u8; 20];
+        out.extend_from_slice(crate::stdlib::str_format::format_i64(
+            status_code,
+            &mut num_buf,
+        ));
+        out.push(b' ');
+        out.extend_from_slice(status_text);
+        out.extend_from_slice(b"\r\n");
+    }
     if !headers.is_empty() {
         out.extend_from_slice(headers);
         out.extend_from_slice(b"\r\n");
@@ -343,9 +369,32 @@ fn build_http_response(
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"Content-Length: ");
-    let _ = write!(out, "{}", body.len());
+    let mut len_buf = [0u8; 20];
+    out.extend_from_slice(crate::stdlib::str_format::format_i64(
+        body.len() as i64,
+        &mut len_buf,
+    ));
     out.extend_from_slice(b"\r\n\r\n");
     out.extend_from_slice(body);
+}
+
+#[inline]
+fn build_http_response(
+    status_code: i64,
+    status_text: &[u8],
+    headers: &[u8],
+    conn_header: Option<&[u8]>,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    build_http_response_into(
+        &mut out,
+        status_code,
+        status_text,
+        headers,
+        conn_header,
+        body,
+    );
     out
 }
 
@@ -477,6 +526,14 @@ pub extern "C" fn qi_runtime_serialize_http_response(
     crate::stdlib::bytes_ffi::register_bytes(out)
 }
 
+#[inline(always)]
+fn rc_cstr_bytes<'a>(p: *const c_char) -> &'a [u8] {
+    if p.is_null() {
+        return &[];
+    }
+    unsafe { crate::stdlib::qi_str::rc_cstr_as_str(p).as_bytes() }
+}
+
 /// 跟 qi_runtime_serialize_http_response 同样的功能，额外接 keep_alive 标志，
 /// 自动追加 Connection: keep-alive / close 头部。这样 qi-web 不再需要 注入连接头。
 #[no_mangle]
@@ -487,8 +544,8 @@ pub extern "C" fn qi_runtime_serialize_http_response_ka(
     body_ptr: *const c_char,
     keep_alive: i64,
 ) -> i64 {
-    let status_text = cstr_bytes(status_text_ptr);
-    let headers = cstr_bytes(headers_ptr);
+    let status_text = rc_cstr_bytes(status_text_ptr);
+    let headers = rc_cstr_bytes(headers_ptr);
 
     // 缓存体零拷贝快路径：命中即返回预构建持久句柄（负数），零分配零拷贝
     let cached = cached_body_fast_path(headers, keep_alive != 0);
@@ -502,12 +559,26 @@ pub extern "C" fn qi_runtime_serialize_http_response_ka(
         b"Connection: close"
     };
 
-    let out = if headers_have_sendfile(headers) {
-        serialize_sendfile_response(status_code, status_text, headers, Some(conn_header))
-    } else {
-        let body = cstr_bytes(body_ptr);
-        build_http_response(status_code, status_text, headers, Some(conn_header), body)
-    };
+    if headers_have_sendfile(headers) {
+        let out = serialize_sendfile_response(status_code, status_text, headers, Some(conn_header));
+        return crate::stdlib::bytes_ffi::register_bytes(out);
+    }
+
+    let body = rc_cstr_bytes(body_ptr);
+    // 异步连接热路径：直接写入线程本地复用缓冲，零堆分配、零全局 DashMap 锁
+    if let Some(h) = crate::stdlib::bytes_ffi::write_tls_resp(|out| {
+        build_http_response_into(
+            out,
+            status_code,
+            status_text,
+            headers,
+            Some(conn_header),
+            body,
+        );
+    }) {
+        return h;
+    }
+    let out = build_http_response(status_code, status_text, headers, Some(conn_header), body);
     crate::stdlib::bytes_ffi::register_bytes(out)
 }
 
@@ -533,12 +604,75 @@ pub struct RequestParts {
     keep_alive: i64,
 }
 
+/// 静态不朽 HTTP 方法单例（含 24B RC header，retain/release 均 no-op，零分配零原子操作）。
+#[repr(C)]
+struct StaticMethodBuf<const N: usize> {
+    magic: u64,
+    refcount: i64,
+    capacity: i64,
+    data: [u8; N],
+}
+
+macro_rules! def_immortal_method {
+    ($name:ident, $len:expr, $bytes:expr) => {
+        static $name: StaticMethodBuf<{ $len + 1 }> = StaticMethodBuf {
+            magic: crate::stdlib::qi_str::QI_STR_MAGIC,
+            refcount: crate::stdlib::qi_str::IMMORTAL_RC,
+            capacity: $len as i64,
+            data: *$bytes,
+        };
+    };
+}
+
+def_immortal_method!(IMM_GET, 3, b"GET\0");
+def_immortal_method!(IMM_POST, 4, b"POST\0");
+def_immortal_method!(IMM_PUT, 3, b"PUT\0");
+def_immortal_method!(IMM_DELETE, 6, b"DELETE\0");
+def_immortal_method!(IMM_HEAD, 4, b"HEAD\0");
+def_immortal_method!(IMM_OPTIONS, 7, b"OPTIONS\0");
+def_immortal_method!(IMM_PATCH, 5, b"PATCH\0");
+def_immortal_method!(IMM_ROOT, 1, b"/\0");
+
+#[inline]
+fn immortal_method_ptr(b: &[u8]) -> Option<*mut c_char> {
+    let p = match b {
+        b"GET" => IMM_GET.data.as_ptr(),
+        b"POST" => IMM_POST.data.as_ptr(),
+        b"PUT" => IMM_PUT.data.as_ptr(),
+        b"DELETE" => IMM_DELETE.data.as_ptr(),
+        b"HEAD" => IMM_HEAD.data.as_ptr(),
+        b"OPTIONS" => IMM_OPTIONS.data.as_ptr(),
+        b"PATCH" => IMM_PATCH.data.as_ptr(),
+        _ => return None,
+    };
+    Some(p as *mut c_char)
+}
+
 /// 持有一个 RC C 串引用的 RAII 包装：Drop 时 release。
 struct RcStr(*mut c_char);
 
 impl RcStr {
+    #[inline]
+    fn from_method_bytes(b: &[u8]) -> Self {
+        if let Some(p) = immortal_method_ptr(b) {
+            return RcStr(p);
+        }
+        Self::from_bytes(b)
+    }
+
+    #[inline]
+    fn from_path_bytes(b: &[u8]) -> Self {
+        if b == b"/" {
+            return RcStr(IMM_ROOT.data.as_ptr() as *mut c_char);
+        }
+        Self::from_bytes(b)
+    }
+
     /// 从字节分配（内嵌 NUL 替换为空格，保持 C 字符串约束）。refcount = 1。
     fn from_bytes(b: &[u8]) -> Self {
+        if b.is_empty() {
+            return RcStr(crate::stdlib::qi_str::rc_cstr_from_bytes(b""));
+        }
         if b.contains(&0) {
             let cleaned: Vec<u8> = b.iter().map(|&x| if x == 0 { b' ' } else { x }).collect();
             RcStr(crate::stdlib::qi_str::rc_cstr_from_bytes(&cleaned))
@@ -551,6 +685,47 @@ impl RcStr {
     fn as_ptr(&self) -> *const c_char {
         self.0
     }
+}
+
+thread_local! {
+    static REQ_PARTS_POOL: RefCell<Option<Box<RequestParts>>> = const { RefCell::new(None) };
+    static MATCH_RES_POOL: RefCell<Option<Box<MatchResult>>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn box_request_parts(parts: RequestParts) -> *mut RequestParts {
+    let recycled = REQ_PARTS_POOL
+        .try_with(|c| c.borrow_mut().take())
+        .ok()
+        .flatten();
+    let mut b = match recycled {
+        Some(mut b) => {
+            *b = parts;
+            b
+        }
+        None => Box::new(parts),
+    };
+    let ptr: *mut RequestParts = &mut *b;
+    let _ = Box::into_raw(b);
+    ptr
+}
+
+#[inline]
+fn box_match_result(res: MatchResult) -> *mut MatchResult {
+    let recycled = MATCH_RES_POOL
+        .try_with(|c| c.borrow_mut().take())
+        .ok()
+        .flatten();
+    let mut b = match recycled {
+        Some(mut b) => {
+            *b = res;
+            b
+        }
+        None => Box::new(res),
+    };
+    let ptr: *mut MatchResult = &mut *b;
+    let _ = Box::into_raw(b);
+    ptr
 }
 
 impl Drop for RcStr {
@@ -568,10 +743,9 @@ unsafe impl Sync for RcStr {}
 /// 失败返回 null。调用方负责调 qi_web_request_parts_free 释放。
 #[no_mangle]
 pub extern "C" fn qi_web_parse_request_bytes(bytes_handle: i64) -> *mut RequestParts {
-    // 借引用字节池数据解析（零拷贝）。RequestParts 内部按需 CString 拷贝出来，
-    // 闭包返回后字节池里的 Vec 仍归字节池所有。
+    // 借引用字节池数据解析（零拷贝）。
     match crate::stdlib::bytes_ffi::with_bytes(bytes_handle, parse_http_request) {
-        Some(parts) => Box::into_raw(Box::new(parts)),
+        Some(parts) => box_request_parts(parts),
         None => std::ptr::null_mut(),
     }
 }
@@ -583,13 +757,49 @@ pub extern "C" fn qi_web_parse_request_cstr(s: *const c_char) -> *mut RequestPar
         return std::ptr::null_mut();
     }
     let bytes = unsafe { CStr::from_ptr(s).to_bytes() };
-    Box::into_raw(Box::new(parse_http_request(bytes)))
+    box_request_parts(parse_http_request(bytes))
+}
+
+#[inline]
+fn find_crlf(bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\n') {
+        let nl = pos + rel;
+        if nl >= 1 && bytes[nl - 1] == b'\r' {
+            return Some(nl - 1);
+        }
+        pos = nl + 1;
+    }
+    None
+}
+
+#[inline]
+fn find_crlf2(bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    while pos + 3 < bytes.len() {
+        let rel = bytes[pos..].iter().position(|&b| b == b'\n')?;
+        let nl = pos + rel;
+        if nl >= 1
+            && nl + 2 < bytes.len()
+            && bytes[nl - 1] == b'\r'
+            && bytes[nl + 1] == b'\r'
+            && bytes[nl + 2] == b'\n'
+        {
+            return Some(nl - 1);
+        }
+        pos = nl + 1;
+    }
+    None
 }
 
 fn parse_http_request(bytes: &[u8]) -> RequestParts {
     // 找第一个 \r\n（或 \n）— 请求行结束
-    let line_end = find_subslice(bytes, b"\r\n")
-        .unwrap_or_else(|| find_subslice(bytes, b"\n").unwrap_or(bytes.len()));
+    let line_end = find_crlf(bytes).unwrap_or_else(|| {
+        bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(bytes.len())
+    });
     let request_line = &bytes[..line_end];
 
     // request_line: METHOD SP PATH SP HTTP-VERSION
@@ -620,7 +830,7 @@ fn parse_http_request(bytes: &[u8]) -> RequestParts {
         line_end
     };
     let rest = &bytes[after_line_start..];
-    let (headers, body) = match find_subslice(rest, b"\r\n\r\n") {
+    let (headers, body) = match find_crlf2(rest) {
         Some(boundary) => (&rest[..boundary], &rest[boundary + 4..]),
         None => match find_subslice(rest, b"\n\n") {
             Some(boundary) => (&rest[..boundary], &rest[boundary + 2..]),
@@ -629,12 +839,11 @@ fn parse_http_request(bytes: &[u8]) -> RequestParts {
     };
 
     // 推导 keep-alive：HTTP/1.1 默认保持，除非 Connection: close。
-    // ASCII case-insensitive 找 "connection:" header。
     let keep_alive = parse_connection_keep_alive(headers);
 
     RequestParts {
-        method: RcStr::from_bytes(method),
-        path: RcStr::from_bytes(path),
+        method: RcStr::from_method_bytes(method),
+        path: RcStr::from_path_bytes(path),
         query: RcStr::from_bytes(query),
         headers: RcStr::from_bytes(headers),
         body: RcStr::from_bytes(body),
@@ -644,6 +853,7 @@ fn parse_http_request(bytes: &[u8]) -> RequestParts {
 
 /// 从 headers 字节串里 case-insensitive 解析 Connection 头：
 /// 显式 close → 0；显式 keep-alive 或缺省 → 1
+#[inline]
 fn parse_connection_keep_alive(headers: &[u8]) -> i64 {
     const KEY: &[u8] = b"connection:";
     if headers.len() < KEY.len() {
@@ -651,43 +861,21 @@ fn parse_connection_keep_alive(headers: &[u8]) -> i64 {
     }
     let mut i = 0usize;
     while i + KEY.len() <= headers.len() {
-        let mut matched = true;
-        for k in 0..KEY.len() {
-            let b = headers[i + k];
-            let bl = if b.is_ascii_uppercase() { b | 0x20 } else { b };
-            if bl != KEY[k] {
-                matched = false;
-                break;
-            }
-        }
-        if matched {
-            // 跳过空白
+        if (headers[i] | 0x20) == b'c' && headers[i..i + KEY.len()].eq_ignore_ascii_case(KEY) {
             let mut j = i + KEY.len();
             while j < headers.len() && (headers[j] == b' ' || headers[j] == b'\t') {
                 j += 1;
             }
-            // 取直到 \r 或 \n
             let mut e = j;
             while e < headers.len() && headers[e] != b'\r' && headers[e] != b'\n' {
                 e += 1;
             }
             let val = &headers[j..e];
-            // 比 close
-            if val.len() >= 5 {
-                let lower5: [u8; 5] = [
-                    val[0] | 0x20,
-                    val[1] | 0x20,
-                    val[2] | 0x20,
-                    val[3] | 0x20,
-                    val[4] | 0x20,
-                ];
-                if &lower5 == b"close" {
-                    return 0;
-                }
+            if val.len() >= 5 && val[..5].eq_ignore_ascii_case(b"close") {
+                return 0;
             }
             return 1;
         }
-        // 找下一行起点（可能含 \n 或 \r\n）
         match headers[i..].iter().position(|&b| b == b'\n') {
             Some(rel) => i += rel + 1,
             None => break,
@@ -956,7 +1144,20 @@ pub extern "C" fn qi_web_request_keep_alive(p: *const RequestParts) -> i64 {
 pub extern "C" fn qi_web_request_parts_free(p: *mut RequestParts) -> i64 {
     if !p.is_null() {
         unsafe {
-            drop(Box::from_raw(p));
+            let mut b = Box::from_raw(p);
+            // 先释放内部 RcStr 引用（替换为不朽空串），再把空 Box 留在 TLS 槽位供下个请求复用
+            let empty = empty_cptr() as *mut c_char;
+            b.method = RcStr(empty);
+            b.path = RcStr(empty);
+            b.query = RcStr(empty);
+            b.headers = RcStr(empty);
+            b.body = RcStr(empty);
+            let _ = REQ_PARTS_POOL.try_with(|c| {
+                let mut slot = c.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(b);
+                }
+            });
         }
     }
     0
@@ -981,9 +1182,9 @@ pub extern "C" fn qi_web_request_parts_free(p: *mut RequestParts) -> i64 {
 // 单全局表：每进程只有一个 应用，匹配时不区分 应用 实例。如果未来想多 router
 // 在同进程，把 ROUTER 换成 DashMap<i64, RouteNode> + app_id 入参即可。
 
-#[derive(Default)]
+#[derive(Clone)]
 struct RouteNode {
-    static_children: HashMap<Vec<u8>, RouteNode>,
+    static_children: HashMap<Vec<u8>, RouteNode, RandomState>,
     param_child: Option<(Vec<u8>, Box<RouteNode>)>,
     handlers: [i64; 7],
 }
@@ -991,21 +1192,41 @@ struct RouteNode {
 impl RouteNode {
     fn new() -> Self {
         Self {
-            static_children: HashMap::new(),
+            static_children: HashMap::with_hasher(RandomState::new()),
             param_child: None,
             handlers: [-1; 7],
         }
     }
 }
 
-// Mutex 是写锁路径（注册路由时） + RwLock 想法不直接套，因为修改和读取都
-// 走同一棵树。但**注册只在 server 启动期发生，运行期 100% read**。所以：
-// 注册：write lock（启动时一次性，无并发竞争）
-// 匹配：read lock（多线程并发读，零阻塞）
-static ROUTER: OnceLock<std::sync::RwLock<RouteNode>> = OnceLock::new();
+/// 无锁 RCU 路由快照：启动期注册时持写锁克隆一份不可变树原子发布到 `ROUTER_SNAP`；
+/// 请求热路径仅做单次 `Acquire` 指针加载，彻底消除多线程 RwLock 读锁的缓存行原子乒乓！
+struct RouterState {
+    draft: RouteNode,
+    /// 启动期保留的旧快照指针，确保任意并发读者永不悬垂（每个服务仅启动时注册几十条路由）。
+    _retired: Vec<usize>,
+}
 
-fn router() -> &'static std::sync::RwLock<RouteNode> {
-    ROUTER.get_or_init(|| std::sync::RwLock::new(RouteNode::new()))
+static ROUTER_WRITER: OnceLock<Mutex<RouterState>> = OnceLock::new();
+static ROUTER_SNAP: AtomicPtr<RouteNode> = AtomicPtr::new(std::ptr::null_mut());
+
+fn router_writer() -> &'static Mutex<RouterState> {
+    ROUTER_WRITER.get_or_init(|| {
+        Mutex::new(RouterState {
+            draft: RouteNode::new(),
+            _retired: Vec::new(),
+        })
+    })
+}
+
+#[inline(always)]
+fn router_snapshot() -> Option<&'static RouteNode> {
+    let p = ROUTER_SNAP.load(Ordering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &*p })
+    }
 }
 
 /// 单个十六进制字符 → 数值（0..15），非法字符返回 None。
@@ -1027,10 +1248,11 @@ fn hex_val(b: u8) -> Option<u8> {
 /// - 路径里的 `+` 是**字面加号**（只有查询串里 `+` 才代表空格），因此这里不动 `+`。
 /// - 非法 `%XX`（后面不足两位或不是十六进制）把 `%` 原样保留，绝不 panic。
 /// - 返回原始字节（可能是合法 UTF-8，也可能是半截多字节序列）；字节级比较天然安全。
-/// - 无 `%` 时走快路径，行为与旧版逐字节匹配完全一致 → ASCII 路由零回归。
-fn percent_decode_segment(seg: &[u8]) -> Vec<u8> {
+/// - 无 `%` 时走零分配快路径，直接借用原切片 `Cow::Borrowed(seg)`。
+#[inline]
+fn percent_decode_segment(seg: &[u8]) -> Cow<'_, [u8]> {
     if !seg.contains(&b'%') {
-        return seg.to_vec();
+        return Cow::Borrowed(seg);
     }
     let mut out = Vec::with_capacity(seg.len());
     let mut i = 0usize;
@@ -1045,7 +1267,7 @@ fn percent_decode_segment(seg: &[u8]) -> Vec<u8> {
         out.push(seg[i]);
         i += 1;
     }
-    out
+    Cow::Owned(out)
 }
 
 #[inline]
@@ -1081,13 +1303,13 @@ pub extern "C" fn qi_web_router_register(
     if mi < 0 {
         return -1;
     }
-    let mut router = router().write().unwrap();
-    let mut cur: &mut RouteNode = &mut *router;
+    let mut state = router_writer().lock().unwrap();
+    let mut cur: &mut RouteNode = &mut state.draft;
     for raw_seg in path.split(|&b| b == b'/').filter(|s| !s.is_empty()) {
         // 注册端也解码：与匹配端保持同一「已解码」规范空间。中文路由通常本就是
         // 原样 UTF-8（无 %，解码即恒等），这里只为对称容错（例如有人注册成 %XX）。
         let seg_decoded = percent_decode_segment(raw_seg);
-        let seg = seg_decoded.as_slice();
+        let seg: &[u8] = &seg_decoded;
         if seg.len() >= 2 && seg.first() == Some(&b'{') && seg.last() == Some(&b'}') {
             let name = &seg[1..seg.len() - 1];
             if cur.param_child.is_none() {
@@ -1107,6 +1329,11 @@ pub extern "C" fn qi_web_router_register(
         }
     }
     cur.handlers[mi as usize] = handler_index;
+    let new_ptr = Box::into_raw(Box::new(state.draft.clone()));
+    let old_ptr = ROUTER_SNAP.swap(new_ptr, Ordering::Release);
+    if !old_ptr.is_null() {
+        state._retired.push(old_ptr as usize);
+    }
     0
 }
 
@@ -1134,14 +1361,15 @@ pub extern "C" fn qi_web_router_match(
     let path = unsafe { CStr::from_ptr(path_ptr).to_bytes() };
     let mi = method_idx(method);
 
-    let router = router().read().unwrap();
-    let mut cur: &RouteNode = &*router;
+    let Some(mut cur) = router_snapshot() else {
+        return std::ptr::null_mut();
+    };
     let mut params: Vec<u8> = Vec::new();
     for raw_seg in path.split(|&b| b == b'/').filter(|s| !s.is_empty()) {
         // 请求路径段先百分号解码，再拿去和注册的原样 UTF-8 段做字节比较。
         // 这样浏览器发来的 `/%E7%99%BB%E5%87%BA` 能命中注册的 `/登出`。
         let seg_decoded = percent_decode_segment(raw_seg);
-        let seg = seg_decoded.as_slice();
+        let seg: &[u8] = &seg_decoded;
         if let Some(child) = cur.static_children.get(seg) {
             cur = child;
         } else if let Some((name, pchild)) = cur.param_child.as_ref() {
@@ -1171,21 +1399,23 @@ pub extern "C" fn qi_web_router_match(
             method_mask |= 1u8 << i;
         }
     }
-    // 解码后的参数字节通常是合法 UTF-8（正常中文）。半截 / 非法 UTF-8（如
-    // `/用户/%E7%99`）走 lossy 替换成 U+FFFD，保证交给 Qi 侧的 字符串 永远满足
-    // UTF-8 公约，绝不触发下游 from_utf8_unchecked 的未定义行为，也绝不 panic。
-    let params_bytes: std::borrow::Cow<'_, [u8]> = match std::str::from_utf8(&params) {
-        Ok(_) => std::borrow::Cow::Borrowed(&params),
-        Err(_) => {
-            std::borrow::Cow::Owned(String::from_utf8_lossy(&params).into_owned().into_bytes())
+    let params_rc = if params.is_empty() {
+        RcStr(empty_cptr() as *mut c_char)
+    } else {
+        match std::str::from_utf8(&params) {
+            Ok(_) => RcStr::from_bytes(&params),
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(&params);
+                RcStr::from_bytes(lossy.as_bytes())
+            }
         }
     };
-    Box::into_raw(Box::new(MatchResult {
+    box_match_result(MatchResult {
         handler_index,
         path_hit: 1,
-        params: RcStr::from_bytes(&params_bytes),
+        params: params_rc,
         method_mask,
-    }))
+    })
 }
 
 #[no_mangle]
@@ -1225,23 +1455,27 @@ pub extern "C" fn qi_web_match_method_mask(m: *const MatchResult) -> i64 {
 pub extern "C" fn qi_web_match_free(m: *mut MatchResult) -> i64 {
     if !m.is_null() {
         unsafe {
-            drop(Box::from_raw(m));
+            let mut b = Box::from_raw(m);
+            b.params = RcStr(empty_cptr() as *mut c_char);
+            let _ = MATCH_RES_POOL.try_with(|c| {
+                let mut slot = c.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(b);
+                }
+            });
         }
     }
     0
 }
 
-/// 一次 alloc 构建 请求标识文本（替代 qi 端 prefix + "-" + int_to_string(ms) 三步链）
-/// prefix 为空 → "qi-{ms}"；否则 "{prefix}-{ms}"
-/// 返回 *mut c_char，调用方负责 qi_string_free 释放
+/// 一次分配构建 请求标识文本（栈上两位数查表格式化 + 64B 短串 TLS 池，零 Vec、零 std::fmt）
 #[no_mangle]
 pub extern "C" fn qi_web_build_request_id(prefix_ptr: *const c_char, ms: i64) -> *mut c_char {
     let prefix = if prefix_ptr.is_null() {
         b"qi" as &[u8]
     } else {
         unsafe {
-            let cs = CStr::from_ptr(prefix_ptr);
-            let bytes = cs.to_bytes();
+            let bytes = CStr::from_ptr(prefix_ptr).to_bytes();
             if bytes.is_empty() {
                 b"qi" as &[u8]
             } else {
@@ -1249,13 +1483,17 @@ pub extern "C" fn qi_web_build_request_id(prefix_ptr: *const c_char, ms: i64) ->
             }
         }
     };
-    // 估算容量：prefix + "-" + 20 字节 i64 max
-    let mut buf: Vec<u8> = Vec::with_capacity(prefix.len() + 22);
-    buf.extend_from_slice(prefix);
-    buf.push(b'-');
-    let _ = std::io::Write::write_fmt(&mut buf, format_args!("{}", ms));
-    // prefix/ms 均不含内部 NUL；rc_cstr 分配（带隐藏 header，qi_string_free 可释放）
-    crate::stdlib::qi_str::rc_cstr_from_bytes(&buf)
+    let mut num_buf = [0u8; 20];
+    let num = crate::stdlib::str_format::format_i64(ms, &mut num_buf);
+    let plen = prefix.len();
+    let nlen = num.len();
+    unsafe {
+        crate::stdlib::qi_str::rc_cstr_build(plen + 1 + nlen, |dst| {
+            std::ptr::copy_nonoverlapping(prefix.as_ptr(), dst, plen);
+            *dst.add(plen) = b'-';
+            std::ptr::copy_nonoverlapping(num.as_ptr(), dst.add(plen + 1), nlen);
+        })
+    }
 }
 
 fn fallback_500() -> *const c_char {
@@ -1279,25 +1517,25 @@ mod route_decode_tests {
 
     #[test]
     fn ascii_segment_is_identity() {
-        assert_eq!(percent_decode_segment(b"logout"), b"logout");
-        assert_eq!(percent_decode_segment(b"api"), b"api");
+        assert_eq!(percent_decode_segment(b"logout").as_ref(), b"logout");
+        assert_eq!(percent_decode_segment(b"api").as_ref(), b"api");
     }
 
     #[test]
     fn plus_is_literal_in_path() {
         // 路径里 '+' 是字面加号，不转空格（区别于查询串语义）
-        assert_eq!(percent_decode_segment(b"a+b"), b"a+b");
+        assert_eq!(percent_decode_segment(b"a+b").as_ref(), b"a+b");
     }
 
     #[test]
     fn decodes_chinese_utf8() {
         // "登出" 的 UTF-8 百分号编码，大小写十六进制都要还原成原字节
         assert_eq!(
-            percent_decode_segment(b"%E7%99%BB%E5%87%BA"),
+            percent_decode_segment(b"%E7%99%BB%E5%87%BA").as_ref(),
             "登出".as_bytes()
         );
         assert_eq!(
-            percent_decode_segment(b"%e7%99%bb%e5%87%ba"),
+            percent_decode_segment(b"%e7%99%bb%e5%87%ba").as_ref(),
             "登出".as_bytes()
         );
     }
@@ -1305,12 +1543,12 @@ mod route_decode_tests {
     #[test]
     fn invalid_or_truncated_percent_is_literal_no_panic() {
         // 非十六进制 → 原样保留 '%'
-        assert_eq!(percent_decode_segment(b"%ZZ"), b"%ZZ");
+        assert_eq!(percent_decode_segment(b"%ZZ").as_ref(), b"%ZZ");
         // 不足两位十六进制的半截转义 → 原样保留，绝不 panic
-        assert_eq!(percent_decode_segment(b"%"), b"%");
-        assert_eq!(percent_decode_segment(b"%E"), b"%E");
+        assert_eq!(percent_decode_segment(b"%").as_ref(), b"%");
+        assert_eq!(percent_decode_segment(b"%E").as_ref(), b"%E");
         // 完整的单字节转义 %E7 → 还原成字节 0xE7（合法行为）
-        assert_eq!(percent_decode_segment(b"%E7"), &[0xE7u8]);
+        assert_eq!(percent_decode_segment(b"%E7").as_ref(), &[0xE7u8]);
     }
 
     #[test]

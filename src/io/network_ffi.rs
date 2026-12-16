@@ -968,6 +968,13 @@ async fn 关闭信号_watcher() {
     }
 }
 
+static BENCH_RUST_ONLY: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn bench_rust_only() -> bool {
+    *BENCH_RUST_ONLY.get_or_init(|| std::env::var_os("QI_BENCH_RUST_ONLY").is_some())
+}
+
 async fn handle_conn_async(
     mut stream: tokio::net::TcpStream,
     handler_addr: usize,
@@ -975,148 +982,243 @@ async fn handle_conn_async(
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // PROBE: 是否启用纯 Rust 硬编码响应（跳过 qi handler）。
-    // 用于诊断"瓶颈是 qi handler 还是 IO 层"。
-    let probe_rust_only = std::env::var("QI_BENCH_RUST_ONLY").is_ok();
+    let probe_rust_only = bench_rust_only();
     const HARDCODED_RESPONSE: &[u8] =
         b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok";
 
-    let mut read_buf = vec![0u8; 16384];
+    // 每连接复用读写缓冲：整条连接生命期内不再按请求重复 16KB malloc/free，
+    // 并原生支持 HTTP/1.1 粘包 / pipelining 批量处理与单次 write_all。
+    let mut read_buf = [0u8; 16384];
     let mut accumulated: Vec<u8> = Vec::with_capacity(16384);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(16384);
+    let mut read_pos: usize = 0;
 
     loop {
-        // 读到完整请求为止 —— 完整性检测在 Rust 内联，不走 Qi 回调
-        loop {
-            match stream.read(&mut read_buf).await {
-                Ok(0) => return, // peer close
-                Ok(n) => accumulated.extend_from_slice(&read_buf[..n]),
-                Err(_) => return,
+        // 先尝试直接消费 accumulated 中已经到达的完整请求（含 pipelined 粘包）
+        write_buf.clear();
+        let mut close_after_write = false;
+        let mut streaming_closed = false;
+
+        while let Some((req_len, keep_alive)) = parse_http_frame(&accumulated[read_pos..]) {
+            let req_start = read_pos;
+            let req_end = read_pos + req_len;
+            read_pos = req_end;
+
+            if probe_rust_only {
+                write_buf.extend_from_slice(HARDCODED_RESPONSE);
+            } else {
+                let req_slice = &accumulated[req_start..req_end];
+                let resp_handle = crate::stdlib::bytes_ffi::with_tls_req_resp(req_slice, |rh| {
+                    invoke_handler(handler_addr, app_addr as *const c_void, rh, 0)
+                });
+
+                if resp_handle == 0 {
+                    // 0 = handler 已自行流式写完
+                    streaming_closed = true;
+                    break;
+                } else if resp_handle == crate::stdlib::bytes_ffi::TLS_RESP_HANDLE {
+                    crate::stdlib::bytes_ffi::append_tls_resp_to(&mut write_buf);
+                } else if resp_handle < 0 {
+                    let arc = match crate::stdlib::bytes_ffi::persistent_arc(resp_handle) {
+                        Some(a) => a,
+                        None => return,
+                    };
+                    write_buf.extend_from_slice(&arc);
+                } else {
+                    let resp = match crate::stdlib::bytes_ffi::take_bytes(resp_handle) {
+                        Some(v) => v,
+                        None => return,
+                    };
+                    write_buf.extend_from_slice(&resp);
+                }
             }
-            if http_request_complete(&accumulated) {
+
+            if !keep_alive {
+                close_after_write = true;
                 break;
             }
         }
 
-        // 决定 keep-alive（在 move 之前 borrow 一下）
-        let keep_alive = !request_has_connection_close(&accumulated);
-
-        if probe_rust_only {
-            // 纯 Rust 路径：跳过 qi handler，直接写硬编码响应
-            accumulated.clear();
-            if stream.write_all(HARDCODED_RESPONSE).await.is_err() {
+        if !write_buf.is_empty() {
+            if stream.write_all(&write_buf).await.is_err() {
                 return;
             }
-            if !keep_alive {
-                return;
-            }
-            continue;
         }
-
-        // 整个 buffer move 进字节池，不 clone。下一轮请求重新 alloc。
-        let req_bytes = std::mem::take(&mut accumulated);
-        let req_handle = crate::stdlib::bytes_ffi::register_bytes(req_bytes);
-
-        // 同步调 qi handler — 这是 μs 级 CPU 工作，短暂占用 tokio worker 没事
-        let resp_handle = invoke_handler(handler_addr, app_addr as *const c_void, req_handle, 0);
-        // handler 可能已经释放了；no-op 再来一次
-        crate::stdlib::bytes_ffi::free_bytes(req_handle);
-
-        // 0 = handler 已自行流式写完；负数是**合法的持久句柄**（预构建缓存响应），不是错误
-        if resp_handle == 0 {
+        if streaming_closed || close_after_write {
             return;
         }
 
-        // 取响应字节，async 写回。负句柄 = 预构建持久响应：Arc 借用零拷贝直写。
-        if resp_handle < 0 {
-            let arc = match crate::stdlib::bytes_ffi::persistent_arc(resp_handle) {
-                Some(a) => a,
-                None => return,
-            };
-            if stream.write_all(&arc).await.is_err() {
-                return;
+        // 回收已消费字节：常见情况 read_pos == accumulated.len()，O(1) clear 零拷贝
+        if read_pos > 0 {
+            if read_pos >= accumulated.len() {
+                accumulated.clear();
+            } else {
+                let rem = accumulated.len() - read_pos;
+                accumulated.copy_within(read_pos.., 0);
+                accumulated.truncate(rem);
             }
-        } else {
-            let resp = match crate::stdlib::bytes_ffi::take_bytes(resp_handle) {
-                Some(v) => v,
-                None => return,
-            };
-            if stream.write_all(&resp).await.is_err() {
-                return;
-            }
+            read_pos = 0;
         }
-        let _ = stream.flush().await;
 
-        if !keep_alive {
-            return;
+        // 读下一批字节
+        match stream.read(&mut read_buf).await {
+            Ok(0) => return, // peer close
+            Ok(n) => accumulated.extend_from_slice(&read_buf[..n]),
+            Err(_) => return,
         }
-        // accumulated 已经被 take 走，下轮循环重新积累
-        accumulated.reserve(16384);
     }
 }
 
-/// 判断 HTTP/1.1 请求是否完整：headers 找到 \r\n\r\n + body 字节数 ≥ Content-Length。
-/// 没 Content-Length 头视为无 body 请求（GET/HEAD）。
-fn http_request_complete(bytes: &[u8]) -> bool {
-    let header_end = match bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(p) => p,
-        None => return false,
+/// 快速寻找 `\r\n\r\n` 结束边界（利用 `\n` 单字节扫描，LLVM 自动向量化）。
+#[inline]
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    while pos + 3 < bytes.len() {
+        let rel = bytes[pos..].iter().position(|&b| b == b'\n')?;
+        let nl = pos + rel;
+        if nl >= 1
+            && nl + 2 < bytes.len()
+            && bytes[nl - 1] == b'\r'
+            && bytes[nl + 1] == b'\r'
+            && bytes[nl + 2] == b'\n'
+        {
+            return Some(nl - 1);
+        }
+        pos = nl + 1;
+    }
+    None
+}
+
+/// 单遍扫描判断 `bytes` 前缀是否包含一条完整 HTTP/1.1 请求。
+/// 返回 `Some((请求总字节数, keep_alive))`；不完整返回 `None`。
+/// 支持 Content-Length、无 body（GET/HEAD）、以及 Transfer-Encoding: chunked。
+#[inline]
+fn parse_http_frame(bytes: &[u8]) -> Option<(usize, bool)> {
+    let header_end = find_header_end(bytes)?;
+    let headers = &bytes[..header_end];
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut keep_alive = true;
+
+    // 跳过请求行，逐行扫 header（一次遍历同时解析 Content-Length / Connection / Transfer-Encoding）
+    let mut i = match headers.iter().position(|&b| b == b'\n') {
+        Some(p) => p + 1,
+        None => headers.len(),
     };
-    let headers = &bytes[..header_end];
-
-    // 找 Content-Length（不区分大小写）
-    let cl_needle = b"content-length:";
-    let mut idx = 0;
-    while idx + cl_needle.len() <= headers.len() {
-        if headers[idx..idx + cl_needle.len()].eq_ignore_ascii_case(cl_needle) {
-            // 行内取值
-            let line_end = headers[idx..]
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .map(|p| idx + p)
-                .unwrap_or(headers.len());
-            let value_bytes = &headers[idx + cl_needle.len()..line_end];
-            // 解析 i64
-            let value_str = match std::str::from_utf8(value_bytes) {
-                Ok(s) => s.trim(),
-                Err(_) => return true, // 解析失败保守判完整
-            };
-            let cl: usize = match value_str.parse() {
-                Ok(v) => v,
-                Err(_) => return true,
-            };
-            let body_received = bytes.len() - header_end - 4;
-            return body_received >= cl;
+    while i < headers.len() {
+        let line_end = match headers[i..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                let end = i + rel;
+                if end > i && headers[end - 1] == b'\r' {
+                    end - 1
+                } else {
+                    end
+                }
+            }
+            None => headers.len(),
+        };
+        let next_i = match headers[i..].iter().position(|&b| b == b'\n') {
+            Some(rel) => i + rel + 1,
+            None => headers.len(),
+        };
+        let line = &headers[i..line_end];
+        // 首字母快筛：绝大多数 header（Host/User-Agent/Accept…）一条字节比较直接跳过
+        if let Some(&first) = line.first() {
+            match first | 0x20 {
+                b'c' => {
+                    if line.len() > 15 && line[..15].eq_ignore_ascii_case(b"content-length:") {
+                        let mut v = &line[15..];
+                        while matches!(v.first(), Some(b' ' | b'\t')) {
+                            v = &v[1..];
+                        }
+                        let mut n = 0usize;
+                        let mut got = false;
+                        for &b in v {
+                            if b.is_ascii_digit() {
+                                n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+                                got = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        if got {
+                            content_length = Some(n);
+                        }
+                    } else if line.len() > 11 && line[..11].eq_ignore_ascii_case(b"connection:") {
+                        let mut v = &line[11..];
+                        while matches!(v.first(), Some(b' ' | b'\t')) {
+                            v = &v[1..];
+                        }
+                        if v.len() >= 5 && v[..5].eq_ignore_ascii_case(b"close") {
+                            keep_alive = false;
+                        }
+                    }
+                }
+                b't' => {
+                    if line.len() > 18 && line[..18].eq_ignore_ascii_case(b"transfer-encoding:") {
+                        if line[18..]
+                            .windows(7)
+                            .any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                        {
+                            is_chunked = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
-        idx += 1;
+        i = next_i;
     }
-    // 没 Content-Length —— GET/HEAD 等无 body 请求，complete
-    true
-}
 
-fn request_has_connection_close(bytes: &[u8]) -> bool {
-    let header_end = bytes
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(bytes.len());
-    let headers = &bytes[..header_end];
-
-    // 大小写无关搜 "connection:" 然后看其行内是否带 "close"
-    let needle = b"connection:";
-    let mut i = 0;
-    while i + needle.len() <= headers.len() {
-        if headers[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            // 找到 connection: header，往后到行尾扫 close
-            let line_end = headers[i..]
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .map(|p| i + p)
-                .unwrap_or(headers.len());
-            let value = &headers[i + needle.len()..line_end];
-            return value.windows(5).any(|w| w.eq_ignore_ascii_case(b"close"));
+    let body_start = header_end + 4;
+    if let Some(cl) = content_length {
+        let total = body_start.checked_add(cl)?;
+        if bytes.len() >= total {
+            Some((total, keep_alive))
+        } else {
+            None
         }
-        i += 1;
+    } else if is_chunked {
+        // 扫描 chunked body 直到 `0\r\n\r\n`
+        let mut pos = body_start;
+        loop {
+            let rel = bytes[pos..].windows(2).position(|w| w == b"\r\n")?;
+            let size_line = &bytes[pos..pos + rel];
+            let mut sz = 0usize;
+            let mut got = false;
+            for &b in size_line {
+                let d = match b {
+                    b'0'..=b'9' => (b - b'0') as usize,
+                    b'a'..=b'f' => (b - b'a' + 10) as usize,
+                    b'A'..=b'F' => (b - b'A' + 10) as usize,
+                    b';' | b' ' | b'\t' => break,
+                    _ => return Some((bytes.len(), keep_alive)),
+                };
+                sz = sz.checked_mul(16)?.checked_add(d)?;
+                got = true;
+            }
+            if !got {
+                return Some((bytes.len(), keep_alive));
+            }
+            pos += rel + 2;
+            if sz == 0 {
+                // 跳过尾部 trailers 直到空行 \r\n
+                if bytes.get(pos..pos + 2) == Some(b"\r\n") {
+                    return Some((pos + 2, keep_alive));
+                }
+                let end_rel = find_header_end(&bytes[pos..])?;
+                return Some((pos + end_rel + 4, keep_alive));
+            }
+            let next = pos.checked_add(sz)?.checked_add(2)?;
+            if bytes.len() < next {
+                return None;
+            }
+            pos = next;
+        }
+    } else {
+        Some((body_start, keep_alive))
     }
-    false
 }
 
 // ============================================================================

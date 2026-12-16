@@ -6,10 +6,89 @@
 #![allow(non_snake_case)]
 
 use dashmap::DashMap;
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
+
+/// 异步 HTTP 连接热路径专用线程本地借用请求句柄 / 线程本地复用响应句柄。
+/// 与 `COUNTER`（从 1 递增）及持久句柄（恒负）永不碰撞；绕过全局 DashMap 分片锁与每请求 Vec 分配。
+pub(crate) const TLS_REQ_HANDLE: i64 = i64::MAX;
+pub(crate) const TLS_RESP_HANDLE: i64 = i64::MAX - 1;
+
+thread_local! {
+    static TLS_REQ_SLICE: Cell<(*const u8, usize)> = const { Cell::new((std::ptr::null(), 0)) };
+    static TLS_RESP_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static TLS_RESP_BUF: UnsafeCell<Vec<u8>> = const { UnsafeCell::new(Vec::new()) };
+}
+
+/// 在当前线程绑定一条只读请求切片与可复用响应缓冲，退出作用域（含 panic）自动解绑。
+#[allow(dead_code)]
+pub(crate) fn with_tls_req_resp<F, R>(req: &[u8], f: F) -> R
+where
+    F: FnOnce(i64) -> R,
+{
+    struct Guard {
+        prev_slice: (*const u8, usize),
+        prev_active: bool,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TLS_REQ_SLICE.with(|c| c.set(self.prev_slice));
+            TLS_RESP_ACTIVE.with(|c| c.set(self.prev_active));
+        }
+    }
+    let prev_slice = TLS_REQ_SLICE.with(|c| c.replace((req.as_ptr(), req.len())));
+    let prev_active = TLS_RESP_ACTIVE.with(|c| c.replace(true));
+    let _guard = Guard {
+        prev_slice,
+        prev_active,
+    };
+    f(TLS_REQ_HANDLE)
+}
+
+/// 若当前处于 `with_tls_req_resp` 作用域内，直接把响应写入线程本地复用缓冲并返回 `Some(TLS_RESP_HANDLE)`，
+/// 彻底免去响应 Vec 堆分配与全局 DashMap 插入/取出。
+#[allow(dead_code)]
+pub(crate) fn write_tls_resp<F>(fill: F) -> Option<i64>
+where
+    F: FnOnce(&mut Vec<u8>),
+{
+    let active = TLS_RESP_ACTIVE.with(|c| c.get());
+    if !active {
+        return None;
+    }
+    TLS_RESP_BUF.with(|cell| {
+        // SAFETY: 仅同步响应序列化路径访问本线程独有缓冲，无重入。
+        let buf = unsafe { &mut *cell.get() };
+        buf.clear();
+        fill(buf);
+    });
+    Some(TLS_RESP_HANDLE)
+}
+
+/// 把线程本地响应缓冲追加到调用方发送缓冲。
+#[allow(dead_code)]
+pub(crate) fn append_tls_resp_to(dst: &mut Vec<u8>) {
+    TLS_RESP_BUF.with(|cell| {
+        let buf = unsafe { &*cell.get() };
+        dst.extend_from_slice(buf);
+    });
+}
+
+#[inline(always)]
+fn with_tls_req<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&[u8]) -> R,
+{
+    let (ptr, len) = TLS_REQ_SLICE.with(|c| c.get());
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(f(slice))
+}
 
 // 用 DashMap 替换 Mutex<HashMap>。读 / 写 / 插入 / 删除 都走分片锁——不同
 // 句柄之间不再相互阻塞，hot path（追加切片、读取、释放）的瓶颈消失。
@@ -41,6 +120,12 @@ pub(crate) fn with_bytes<F, R>(handle: i64, f: F) -> Option<R>
 where
     F: FnOnce(&[u8]) -> R,
 {
+    if handle == TLS_REQ_HANDLE {
+        return with_tls_req(f);
+    }
+    if handle == 0 {
+        return Some(f(&[]));
+    }
     pool().get(&handle).map(|v| f(v.as_slice()))
 }
 
@@ -51,8 +136,8 @@ pub(crate) fn take_bytes(handle: i64) -> Option<Vec<u8>> {
 
 /// 内部 API：释放句柄
 pub(crate) fn free_bytes(handle: i64) {
-    if handle < 0 {
-        return; // 持久句柄：释放是 no-op（进程生命周期常驻）
+    if handle <= 0 || handle == TLS_REQ_HANDLE || handle == TLS_RESP_HANDLE {
+        return; // 空句柄 / 持久负句柄 / 线程本地借用句柄：释放是 no-op
     }
     pool().remove(&handle);
 }
@@ -120,19 +205,23 @@ pub extern "C" fn qi_bytes_from_string(s: *const c_char) -> i64 {
 /// NUL 字节用空格替换，因为 C 字符串不能含 NUL）
 #[no_mangle]
 pub extern "C" fn qi_bytes_to_string(handle: i64) -> *mut c_char {
-    let s = match pool().get(&handle) {
-        Some(v) => {
-            let lossy = String::from_utf8_lossy(&v).into_owned();
-            lossy.replace('\0', " ")
-        }
-        None => String::new(),
-    };
+    let s = with_bytes(handle, |v| {
+        let lossy = String::from_utf8_lossy(v).into_owned();
+        lossy.replace('\0', " ")
+    })
+    .unwrap_or_default();
     crate::stdlib::qi_str::rc_cstr_from_string(s)
 }
 
 /// 字节长度
 #[no_mangle]
 pub extern "C" fn qi_bytes_length(handle: i64) -> i64 {
+    if handle == TLS_REQ_HANDLE {
+        return with_tls_req(|s| s.len() as i64).unwrap_or(0);
+    }
+    if handle == 0 {
+        return 0;
+    }
     if handle < 0 {
         return persistent_arc(handle).map(|v| v.len() as i64).unwrap_or(0);
     }
@@ -145,9 +234,8 @@ pub extern "C" fn qi_bytes_get(handle: i64, index: i64) -> i64 {
     if index < 0 {
         return -1;
     }
-    pool()
-        .get(&handle)
-        .and_then(|v| v.get(index as usize).map(|b| *b as i64))
+    with_bytes(handle, |v| v.get(index as usize).map(|b| *b as i64))
+        .flatten()
         .unwrap_or(-1)
 }
 
@@ -212,18 +300,19 @@ pub extern "C" fn qi_bytes_slice(handle: i64, start: i64, len: i64) -> i64 {
     if start < 0 || len < 0 {
         return -1;
     }
-    let new_vec = {
-        let v = match pool().get(&handle) {
-            Some(v) => v,
-            None => return -1,
-        };
+    let new_vec = match with_bytes(handle, |v| {
         let s = start as usize;
         let l = len as usize;
         if s > v.len() {
-            return -1;
+            return None;
         }
         let end = (s + l).min(v.len());
-        v[s..end].to_vec()
+        Some(v[s..end].to_vec())
+    })
+    .flatten()
+    {
+        Some(v) => v,
+        None => return -1,
     };
     let h = next_handle();
     pool().insert(h, new_vec);
@@ -256,26 +345,23 @@ pub extern "C" fn qi_bytes_compare(a: i64, b: i64) -> i64 {
 /// 在 haystack 里查找 needle 切片，返回起始索引；找不到返回 -1
 #[no_mangle]
 pub extern "C" fn qi_bytes_find(haystack: i64, needle: i64) -> i64 {
-    let h = match pool().get(&haystack) {
-        Some(v) => v.clone(),
+    let n = match with_bytes(needle, |v| v.to_vec()) {
+        Some(v) => v,
         None => return -1,
     };
-    let n = match pool().get(&needle) {
-        Some(v) => v.clone(),
-        None => return -1,
-    };
-    if n.is_empty() {
-        return 0;
-    }
-    if n.len() > h.len() {
-        return -1;
-    }
-    for i in 0..=h.len() - n.len() {
-        if h[i..i + n.len()] == n[..] {
-            return i as i64;
+    with_bytes(haystack, |h| {
+        if n.is_empty() {
+            return 0;
         }
-    }
-    -1
+        if n.len() > h.len() {
+            return -1;
+        }
+        h.windows(n.len())
+            .position(|w| w == n.as_slice())
+            .map(|i| i as i64)
+            .unwrap_or(-1)
+    })
+    .unwrap_or(-1)
 }
 
 /// 转十六进制字符串（小写）

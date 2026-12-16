@@ -83,14 +83,20 @@ unsafe fn header_of_mut(base: *const u8) -> *mut BufHeader {
     base.sub(HEADER_SIZE) as *mut BufHeader
 }
 
-/// 短字符串线程本地池上限：24B header + 39B 数据 + 1B NUL = 64B（整条缓存行）。
-/// 所有 `1 <= capacity <= POOL_MAX_CAP` 的 RC 串一律按 POOL_LAYOUT 分配/回收，
-/// 跨线程释放也能安全归还至释放线程本地池；线程退出时 Drop 统一释放，零泄漏。
+/// 短/中字符串两级线程本地池：
+/// - Tier 1 (64B 槽): 24B header + ≤39B 数据 + 1B NUL（短串/键/数字插值，每线程缓存 256 槽）
+/// - Tier 2 (256B 槽): 24B header + 40..=231B 数据 + 1B NUL（HTTP 头部/短 JSON 响应，每线程缓存 64 槽）
+/// 跨线程释放可安全归还至释放线程本地池；线程退出时 Drop 统一释放，零泄漏。
 const POOL_MAX_CAP: usize = 39;
 const POOL_SLOT_SIZE: usize = HEADER_SIZE + POOL_MAX_CAP + 1; // 64
 const POOL_MAX_CACHED: usize = 256;
 
+const POOL_MED_MAX_CAP: usize = 231;
+const POOL_MED_SLOT_SIZE: usize = HEADER_SIZE + POOL_MED_MAX_CAP + 1; // 256
+const POOL_MED_MAX_CACHED: usize = 64;
+
 const _: () = assert!(POOL_SLOT_SIZE == 64);
+const _: () = assert!(POOL_MED_SLOT_SIZE == 256);
 
 #[inline(always)]
 fn pool_layout() -> Layout {
@@ -98,29 +104,46 @@ fn pool_layout() -> Layout {
     unsafe { Layout::from_size_align_unchecked(POOL_SLOT_SIZE, 8) }
 }
 
+#[inline(always)]
+fn pool_med_layout() -> Layout {
+    // SAFETY: 256 > 0 且 8 是 2 的幂且 256 % 8 == 0
+    unsafe { Layout::from_size_align_unchecked(POOL_MED_SLOT_SIZE, 8) }
+}
+
 struct StrPool {
-    len: usize,
-    slots: [*mut u8; POOL_MAX_CACHED],
+    small_len: usize,
+    small_slots: [*mut u8; POOL_MAX_CACHED],
+    med_len: usize,
+    med_slots: [*mut u8; POOL_MED_MAX_CACHED],
 }
 
 impl StrPool {
     const fn new() -> Self {
         Self {
-            len: 0,
-            slots: [std::ptr::null_mut(); POOL_MAX_CACHED],
+            small_len: 0,
+            small_slots: [std::ptr::null_mut(); POOL_MAX_CACHED],
+            med_len: 0,
+            med_slots: [std::ptr::null_mut(); POOL_MED_MAX_CACHED],
         }
     }
 }
 
 impl Drop for StrPool {
     fn drop(&mut self) {
-        let layout = pool_layout();
-        for i in 0..self.len {
+        let small_l = pool_layout();
+        for i in 0..self.small_len {
             unsafe {
-                dealloc(self.slots[i], layout);
+                dealloc(self.small_slots[i], small_l);
             }
         }
-        self.len = 0;
+        self.small_len = 0;
+        let med_l = pool_med_layout();
+        for i in 0..self.med_len {
+            unsafe {
+                dealloc(self.med_slots[i], med_l);
+            }
+        }
+        self.med_len = 0;
     }
 }
 
@@ -132,6 +155,8 @@ thread_local! {
 fn buffer_layout(capacity: usize) -> Layout {
     if capacity <= POOL_MAX_CAP {
         pool_layout()
+    } else if capacity <= POOL_MED_MAX_CAP {
+        pool_med_layout()
     } else {
         // +1 尾部 NUL：让 QiStr.ptr 永远是合法 C 字符串，可直接传给 c_char FFI
         // （strlen/CStr::from_ptr 安全，不越界）。capacity（header 内）仍是真实字节数。
@@ -142,13 +167,28 @@ fn buffer_layout(capacity: usize) -> Layout {
 #[inline(always)]
 unsafe fn alloc_str_raw(capacity: usize) -> *mut u8 {
     if capacity <= POOL_MAX_CAP {
-        // SAFETY: alloc_str_raw 不重入 STR_POOL，仅做单线程固定数组 pop，无别名可变借用。
         let cached = STR_POOL
             .try_with(|cell| {
                 let pool = &mut *cell.get();
-                if pool.len > 0 {
-                    pool.len -= 1;
-                    Some(pool.slots[pool.len])
+                if pool.small_len > 0 {
+                    pool.small_len -= 1;
+                    Some(pool.small_slots[pool.small_len])
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(raw) = cached {
+            return raw;
+        }
+    } else if capacity <= POOL_MED_MAX_CAP {
+        let cached = STR_POOL
+            .try_with(|cell| {
+                let pool = &mut *cell.get();
+                if pool.med_len > 0 {
+                    pool.med_len -= 1;
+                    Some(pool.med_slots[pool.med_len])
                 } else {
                     None
                 }
@@ -170,13 +210,28 @@ unsafe fn alloc_str_raw(capacity: usize) -> *mut u8 {
 #[inline(always)]
 unsafe fn dealloc_str_raw(raw: *mut u8, capacity: usize) {
     if capacity <= POOL_MAX_CAP {
-        // SAFETY: dealloc_str_raw 不重入 STR_POOL，仅做单线程固定数组 push，无别名可变借用。
         let pushed = STR_POOL
             .try_with(|cell| {
                 let pool = &mut *cell.get();
-                if pool.len < POOL_MAX_CACHED {
-                    pool.slots[pool.len] = raw;
-                    pool.len += 1;
+                if pool.small_len < POOL_MAX_CACHED {
+                    pool.small_slots[pool.small_len] = raw;
+                    pool.small_len += 1;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if pushed {
+            return;
+        }
+    } else if capacity <= POOL_MED_MAX_CAP {
+        let pushed = STR_POOL
+            .try_with(|cell| {
+                let pool = &mut *cell.get();
+                if pool.med_len < POOL_MED_MAX_CACHED {
+                    pool.med_slots[pool.med_len] = raw;
+                    pool.med_len += 1;
                     true
                 } else {
                     false
